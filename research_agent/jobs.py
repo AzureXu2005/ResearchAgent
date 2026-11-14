@@ -1,0 +1,363 @@
+"""Tracked local jobs with durable event replay and explicit restart recovery.
+
+This worker runs in the API process: start one uvicorn worker. A remote queue is
+intentionally outside the local version's scope. Every task is tracked and cancelled
+on shutdown; persisted running jobs are marked interrupted on the next startup.
+"""
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from pathlib import Path
+
+from sqlalchemy import select
+
+from research_agent.documents import Page, chunk_pages, extract_document
+from research_agent.models import (
+    Artifact,
+    Clarification,
+    Conversation,
+    Document,
+    Message,
+    Run,
+    RunEvent,
+)
+from research_agent.retrieval import KnowledgeStore
+
+logger = logging.getLogger(__name__)
+TERMINAL = {"completed", "failed", "cancelled", "interrupted"}
+
+
+class JobManager:
+    def __init__(self, settings, session_factory, runner=None):
+        self.settings = settings
+        self.sessions = session_factory
+        self.runner = runner
+        self.tasks: dict[str, asyncio.Task] = {}
+        self.semaphore = asyncio.Semaphore(settings.max_concurrent_runs)
+        self.ingest_semaphore = asyncio.Semaphore(2)
+        self.answers: dict[str, asyncio.Future] = {}
+
+    def recover(self):
+        with self.sessions() as db:
+            for run in db.scalars(
+                select(Run).where(Run.status.in_(["queued", "running", "waiting"]))
+            ):
+                run.status = "interrupted"
+                run.error = "服务重启中断了任务，请重新提交。"
+                db.add(RunEvent(run_id=run.id, data={"type": "error", "message": run.error}))
+                db.add(RunEvent(run_id=run.id, data={"type": "done", "status": "interrupted"}))
+            for question in db.scalars(
+                select(Clarification).where(Clarification.status == "pending")
+            ):
+                question.status = "interrupted"
+            for doc in db.scalars(
+                select(Document).where(
+                    Document.status.in_(["uploaded", "processing", "indexing", "deleting"])
+                )
+            ):
+                doc.status = "failed"
+                doc.error = "服务重启中断了处理，请重试。"
+            db.commit()
+
+    def start(self, key, coroutine):
+        task = asyncio.create_task(coroutine)
+        self.tasks[key] = task
+        task.add_done_callback(lambda done: self.tasks.pop(key, None))
+
+    async def cancel(self, key):
+        task = self.tasks.get(key)
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def close(self):
+        tasks = list(self.tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def emit(self, run_id: str, event: dict):
+        from datetime import datetime, timezone
+
+        event = {"timestamp": datetime.now(timezone.utc).isoformat(), **event}
+        with self.sessions() as db:
+            db.add(RunEvent(run_id=run_id, data=event))
+            db.commit()
+
+    def set_run(self, run_id, status, error=None):
+        with self.sessions() as db:
+            run = db.get(Run, run_id)
+            if run:
+                run.status, run.error = status, error
+                db.commit()
+
+    async def execute(self, run_id: str, request):
+        text_parts: list[str] = []
+        failed = False
+        failure_message = None
+        try:
+            async with self.semaphore:
+                self.set_run(run_id, "running")
+                from research_agent.agent import run_agent
+
+                runner = self.runner or run_agent
+                async with self.active_timeout(request):
+                    async for event in runner(request):
+                        kind = event.get("type")
+                        if kind == "done":
+                            continue  # Durable terminal state is committed by this worker.
+                        if kind == "delta":
+                            text_parts.append(str(event.get("text", "")))
+                        elif kind == "error":
+                            failed = True
+                            failure_message = str(event.get("message", "任务失败"))
+                            self.set_run(run_id, "failed", failure_message)
+                        elif kind == "context":
+                            with self.sessions() as db:
+                                conversation = db.get(Conversation, request.conversation_id)
+                                conversation.summary = event["summary"]
+                                conversation.summarized_messages += event["compressed_messages"]
+                                db.commit()
+                            continue
+                        elif kind == "artifact":
+                            event = self.save_artifact(request, event)
+                        self.emit(run_id, event)
+                if not failed and not text_parts:
+                    raise ValueError("模型没有返回有效回答，请重试。")
+                self.set_run(
+                    run_id,
+                    "failed" if failed else "completed",
+                    failure_message if failed else None,
+                )
+        except asyncio.CancelledError:
+            self.set_run(run_id, "cancelled", "任务已取消")
+            self.emit(run_id, {"type": "status", "stage": "cancelled", "message": "任务已取消"})
+        except TimeoutError:
+            self.set_run(run_id, "failed", "任务超时，请缩小问题范围后重试。")
+            self.emit(run_id, {"type": "error", "message": "任务超时，请缩小问题范围后重试。"})
+        except Exception:
+            # Provider exception strings can contain credentials, prompts, or URLs.
+            # Only log exception class; never return raw provider errors to the browser.
+            logger.warning("Agent run failed", extra={"run_id": run_id}, exc_info=False)
+            self.set_run(run_id, "failed", "任务执行失败，请检查服务配置或稍后重试。")
+            self.emit(
+                run_id, {"type": "error", "message": "任务执行失败，请检查服务配置或稍后重试。"}
+            )
+        finally:
+            with self.sessions() as db:
+                run = db.get(Run, run_id)
+                if text_parts:
+                    suffix = (
+                        "\n\n> 本次任务未完成，以上为部分输出。"
+                        if run.status != "completed"
+                        else ""
+                    )
+                    db.add(
+                        Message(
+                            conversation_id=request.conversation_id,
+                            role="assistant",
+                            content="".join(text_parts) + suffix,
+                        )
+                    )
+                elif run.status == "failed":
+                    db.add(
+                        Message(
+                            conversation_id=request.conversation_id,
+                            role="assistant",
+                            content=f"本次研究未完成：{run.error}\n\n"
+                            "已完成步骤与工具结果保存在执行轨迹中。你可以重新提交继续研究。",
+                        )
+                    )
+                db.add(RunEvent(run_id=run_id, data={"type": "done", "status": run.status}))
+                db.commit()
+
+    @staticmethod
+    async def _watch_active(request, worker):
+        """Waiting for a human does not consume the model execution budget."""
+        elapsed = 0.0
+        loop = asyncio.get_running_loop()
+        previous = loop.time()
+        while True:
+            await asyncio.sleep(0.25)
+            current = loop.time()
+            if not request.waiting:
+                elapsed += current - previous
+            previous = current
+            if elapsed >= request.settings.agent_timeout_seconds:
+                worker.cancel("active_timeout")
+                return
+
+    @asynccontextmanager
+    async def active_timeout(self, request):
+        task = asyncio.create_task(self._watch_active(request, asyncio.current_task()))
+        try:
+            yield
+        except asyncio.CancelledError as exc:
+            if exc.args == ("active_timeout",):
+                raise TimeoutError from None
+            raise
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def ask(self, run_id: str, request, values: dict) -> str:
+        question, reason, options = (
+            values.get("question", ""),
+            values.get("reason", ""),
+            values.get("options", []),
+        )
+        if (
+            not isinstance(question, str)
+            or not 1 <= len(question.strip()) <= 500
+            or not isinstance(reason, str)
+            or not 1 <= len(reason.strip()) <= 1000
+            or not isinstance(options, list)
+            or not 2 <= len(options) <= 3
+            or any(not isinstance(x, str) or not 1 <= len(x.strip()) <= 200 for x in options)
+            or len(set(options)) != len(options)
+        ):
+            raise ValueError("提问需要明确问题、必要原因，以及2–3个不同的候选项。")
+        with self.sessions() as db:
+            previous = db.scalars(select(Clarification).where(Clarification.run_id == run_id)).all()
+            if len(previous) >= 3:
+                raise ValueError("本轮已达到三次澄清上限，请根据现有信息完成可行部分并说明限制。")
+            row = Clarification(
+                run_id=run_id, question=question.strip(), reason=reason.strip(), options=options
+            )
+            db.add(row)
+            db.commit()
+            question_id = row.id
+        future = asyncio.get_running_loop().create_future()
+        self.answers[question_id] = future
+        request.waiting = True
+        self.set_run(run_id, "waiting")
+        self.emit(
+            run_id,
+            {
+                "type": "clarification",
+                "id": question_id,
+                "question": question,
+                "reason": reason,
+                "options": options,
+            },
+        )
+        try:
+            answer = await asyncio.wait_for(future, self.settings.clarification_timeout_seconds)
+            self.emit(
+                run_id, {"type": "clarification_answered", "id": question_id, "answer": answer}
+            )
+            self.set_run(run_id, "running")
+            return answer
+        finally:
+            request.waiting = False
+            self.answers.pop(question_id, None)
+            with self.sessions() as db:
+                row = db.get(Clarification, question_id)
+                if row and row.status == "pending":
+                    row.status = "cancelled"
+                    db.commit()
+
+    def save_artifact(self, request, event):
+        content = str(event.get("content", ""))
+        if len(content) > 500_000:
+            raise ValueError("生成文件过大")
+        name = Path(str(event.get("name", "result.txt")).replace("\\", "/")).name[:240]
+        media_type = "image/svg+xml" if name.lower().endswith(".svg") else "text/plain"
+        if media_type == "image/svg+xml":
+            from defusedxml import ElementTree
+
+            root = ElementTree.fromstring(content)
+            allowed = {
+                "svg",
+                "g",
+                "rect",
+                "text",
+                "tspan",
+                "line",
+                "path",
+                "polygon",
+                "polyline",
+                "circle",
+                "ellipse",
+                "defs",
+                "marker",
+                "title",
+                "desc",
+            }
+            for node in root.iter():
+                if node.tag.split("}")[-1] not in allowed:
+                    raise ValueError("SVG 包含不支持的元素")
+                for key, value in node.attrib.items():
+                    if key.lower().startswith("on") or "href" in key.lower():
+                        raise ValueError("SVG 包含不安全的属性")
+                    if "url(" in value.lower() and not value.strip().startswith("url(#"):
+                        raise ValueError("SVG 不允许外部资源")
+        with self.sessions() as db:
+            artifact = Artifact(
+                user_id=request.user_id,
+                conversation_id=request.conversation_id,
+                name=name,
+                media_type=media_type,
+                content=content,
+            )
+            db.add(artifact)
+            db.commit()
+            return {
+                "type": "artifact",
+                "id": artifact.id,
+                "name": name,
+                "media_type": media_type,
+                "url": f"/api/artifacts/{artifact.id}",
+            }
+
+    async def ingest(self, document_id: str):
+        try:
+            async with self.ingest_semaphore:
+                with self.sessions() as db:
+                    doc = db.get(Document, document_id)
+                    if not doc:
+                        return
+                    doc.status, doc.error = "processing", None
+                    db.commit()
+                    path, name, user_id, scope = doc.path, doc.name, doc.user_id, doc.scope
+                    cached = doc.pages
+                if cached:
+                    pages = [Page(**page) for page in cached]
+                else:
+                    data = await asyncio.to_thread(Path(path).read_bytes)
+                    pages = await asyncio.to_thread(extract_document, data, name)
+                chunks = await asyncio.to_thread(chunk_pages, pages)
+                with self.sessions() as db:
+                    doc = db.get(Document, document_id)
+                    if not doc:
+                        return
+                    doc.pages = [asdict(page) for page in pages]
+                    doc.chunk_count = len(chunks)
+                    doc.status = "indexing" if scope == "knowledge" else "ready"
+                    db.commit()
+                if scope == "knowledge":
+                    async with asyncio.timeout(600):
+                        await KnowledgeStore(self.settings).upsert(
+                            user_id, document_id, name, chunks
+                        )
+                    with self.sessions() as db:
+                        doc = db.get(Document, document_id)
+                        if doc:
+                            doc.status = "ready"
+                            db.commit()
+        except asyncio.CancelledError:
+            self.fail_document(document_id, "处理已中断，请重试。")
+        except ValueError as exc:
+            self.fail_document(document_id, str(exc))
+        except Exception:
+            logger.warning("Document ingestion failed", extra={"document_id": document_id})
+            self.fail_document(document_id, "文档处理失败，请检查服务配置后重试。")
+
+    def fail_document(self, document_id, message):
+        with self.sessions() as db:
+            doc = db.get(Document, document_id)
+            if doc:
+                doc.status, doc.error = "failed", message
+                db.commit()

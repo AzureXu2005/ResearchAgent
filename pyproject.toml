@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "research-agent"
+version = "0.1.0"
+description = "Multi-user research workspace powered by OpenAI Agents SDK and DeepSeek"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115,<1", "uvicorn[standard]>=0.34,<1", "sqlalchemy>=2.0,<3",
+  "pydantic-settings>=2.7,<3", "python-multipart>=0.0.20,<1",
+  "argon2-cffi>=23.1,<26", "httpx>=0.28,<1", "openai-agents>=0.4,<1",
+  "qdrant-client>=1.13,<2", "pymupdf>=1.25,<2", "defusedxml>=0.7,<1",
+  "pyyaml>=6,<7", "alembic>=1.14,<2", "email-validator>=2.2,<3", "jsonschema>=4.20,<5"
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "pytest-asyncio>=0.25,<2", "ruff>=0.11,<1"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["research_agent"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

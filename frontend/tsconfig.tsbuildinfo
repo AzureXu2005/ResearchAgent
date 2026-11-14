@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/auth.tsx","./src/components/markdown.tsx","./src/components/research.tsx","./src/components/resources.tsx","./src/components/sidebar.tsx","./src/components/trace.tsx","./src/hooks/userun.ts"],"version":"5.7.3"}

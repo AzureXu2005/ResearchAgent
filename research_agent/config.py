@@ -1,0 +1,38 @@
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    database_url: str = "sqlite:///./data/research.db"
+    data_dir: Path = Path("data")
+    frontend_origin: str = "http://localhost:5173"
+    secure_cookies: bool = False
+    session_days: int = 7
+    max_upload_mb: int = 25
+    deepseek_api_key: str = ""
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_model: str = "deepseek-flash"
+    clarification_timeout_seconds: int = 86400
+    tavily_api_key: str = ""
+    qdrant_url: str = ""
+    qdrant_api_key: str = ""
+    qdrant_collection: str = "research_documents"
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
+    embedding_model: str = ""
+    embedding_dimensions: int = 1024
+    embedding_batch_size: int = Field(default=10, ge=1, le=256)
+    agent_timeout_seconds: int = 600
+    agent_max_turns: int = 30
+    context_budget_chars: int = 48000
+    max_concurrent_runs: int = 3
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

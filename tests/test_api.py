@@ -1,0 +1,411 @@
+"""Behavior-level tests: auth, tenant isolation, ingestion, replay, and recovery."""
+
+import asyncio
+import json
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from research_agent.config import Settings
+from research_agent.main import create_app
+from research_agent.models import Document, Run
+
+
+async def successful_runner(request):
+    yield {"type": "status", "stage": "planning", "message": "规划中"}
+    yield {
+        "type": "artifact",
+        "id": "untrusted-model-id",
+        "name": "流程.svg",
+        "media_type": "image/svg+xml",
+        "content": '<svg xmlns="http://www.w3.org/2000/svg"><text>Example</text></svg>',
+    }
+    yield {"type": "delta", "text": "这是测试适配器返回的回答。"}
+    yield {"type": "done"}
+
+
+@pytest.fixture
+def app(tmp_path):
+    settings = Settings(
+        _env_file=None, data_dir=tmp_path, database_url=f"sqlite:///{tmp_path / 'test.db'}"
+    )
+    return create_app(settings, runner=successful_runner)
+
+
+@pytest.fixture
+def client(app):
+    with TestClient(app) as client:
+        yield client
+
+
+def register(client, email="alice@example.com"):
+    response = client.post(
+        "/api/auth/register",
+        json={
+            "email": email,
+            "password": "correct horse battery",
+            "name": "研究者",
+        },
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def create_conversation(client):
+    result = client.post("/api/conversations", json={})
+    assert result.status_code == 201
+    return result.json()["id"]
+
+
+def wait_document(client, document_id):
+    for _ in range(80):
+        row = next(row for row in client.get("/api/documents").json() if row["id"] == document_id)
+        if row["status"] in {"ready", "failed"}:
+            return row
+        time.sleep(0.02)
+    pytest.fail("Document did not settle")
+
+
+def test_auth_sessions_are_revoked_and_cross_site_writes_rejected(client):
+    assert client.get("/api/conversations").status_code == 401
+    user = register(client)
+    assert "password_hash" not in user
+    token = client.cookies.get("research_session")
+    assert client.get("/api/auth/me").json()["email"] == "alice@example.com"
+    assert (
+        client.post(
+            "/api/conversations", json={}, headers={"Origin": "https://evil.example"}
+        ).status_code
+        == 403
+    )
+    assert client.post("/api/auth/logout").status_code == 200
+    client.cookies.set("research_session", token)
+    assert client.get("/api/auth/me").status_code == 401
+    assert (
+        client.post(
+            "/api/auth/login", json={"email": "alice@example.com", "password": "wrong"}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/api/auth/login",
+            json={"email": "alice@example.com", "password": "correct horse battery"},
+        ).status_code
+        == 200
+    )
+
+
+def test_run_replay_persistence_and_tenant_isolation(client):
+    register(client)
+    conversation = create_conversation(client)
+    result = client.post(f"/api/conversations/{conversation}/runs", json={"message": "测试问题"})
+    assert result.status_code == 202, result.text
+    run_id = result.json()["id"]
+    events_text = client.get(f"/api/runs/{run_id}/events").text
+    events = [
+        json.loads(line[6:]) for line in events_text.splitlines() if line.startswith("data: ")
+    ]
+    assert [event["type"] for event in events] == ["status", "artifact", "delta", "done"]
+    assert events[-1]["status"] == "completed"
+    assert client.get(f"/api/runs/{run_id}/events?after={events[-1]['seq']}").text == ""
+    detail = client.get(f"/api/conversations/{conversation}").json()
+    assert [msg["role"] for msg in detail["messages"]] == ["user", "assistant"]
+    artifact_id = detail["artifacts"][0]["id"]
+    assert artifact_id != "untrusted-model-id"
+    assert (
+        client.get(f"/api/artifacts/{artifact_id}")
+        .headers["content-security-policy"]
+        .startswith("sandbox")
+    )
+    client.post("/api/auth/logout")
+    register(client, "bob@example.com")
+    for path in [
+        f"conversations/{conversation}",
+        f"runs/{run_id}",
+        f"runs/{run_id}/events",
+        f"artifacts/{artifact_id}",
+    ]:
+        assert client.get(f"/api/{path}").status_code == 404
+    assert client.delete(f"/api/conversations/{conversation}").status_code == 404
+    assert client.get("/api/conversations").json() == []
+
+
+def test_documents_skills_memories_and_scopes(client):
+    register(client)
+    upload = client.post(
+        "/api/documents",
+        data={"scope": "attachment"},
+        files=[
+            (
+                "files",
+                ("paper.md", "# Methods\n\nThis is our ECG method.".encode(), "text/markdown"),
+            ),
+            ("files", ("other.txt", b"Another document.", "text/plain")),
+        ],
+    )
+    assert upload.status_code == 202
+    doc_id = upload.json()[0]["id"]
+    assert wait_document(client, doc_id)["status"] == "ready"
+    assert client.get(f"/api/documents/{doc_id}/download").content.startswith(b"# Methods")
+    knowledge = client.post(
+        "/api/documents",
+        data={"scope": "knowledge"},
+        files={"files": ("knowledge.txt", b"A meaningful research result.")},
+    )
+    failed = wait_document(client, knowledge.json()[0]["id"])
+    assert failed["status"] == "failed" and "QDRANT" in failed["error"]
+    skill = client.post(
+        "/api/skills",
+        files={
+            "file": (
+                "SKILL.md",
+                b"---\nname: ecg-review\ndescription: ECG research review\n---\nCompare the methods and datasets.",
+            )
+        },
+    )
+    assert skill.status_code == 201, skill.text
+    memory = client.post("/api/memories", json={"kind": "direction", "content": "心电自监督学习"})
+    assert memory.status_code == 201
+    ids = (doc_id, skill.json()["id"], memory.json()["id"])
+    client.post("/api/auth/logout")
+    register(client, "bob@example.com")
+    conversation = create_conversation(client)
+    assert (
+        client.post(
+            f"/api/conversations/{conversation}/runs",
+            json={"message": "read", "document_ids": [doc_id]},
+        ).status_code
+        == 404
+    )
+    for kind, resource_id in zip(["documents", "skills", "memories"], ids):
+        assert not [r for r in client.get(f"/api/{kind}").json() if not r.get("builtin")]
+        assert client.delete(f"/api/{kind}/{resource_id}").status_code == 404
+
+
+def test_invalid_batch_rolls_back_files_and_database(client, app):
+    register(client)
+    response = client.post(
+        "/api/documents",
+        data={"scope": "attachment"},
+        files=[
+            ("files", ("fine.txt", b"Useful text")),
+            ("files", ("evil.exe", b"binary")),
+        ],
+    )
+    assert response.status_code == 422
+    assert client.get("/api/documents").json() == []
+    assert not list(app.state.settings.data_dir.glob("uploads/*/*"))
+
+
+def test_cancel_active_run_and_reject_duplicate(client, app):
+    async def waiting_runner(request):
+        yield {"type": "status", "stage": "planning", "message": "working"}
+        await asyncio.sleep(30)
+        yield {"type": "done"}
+
+    app.state.jobs.runner = waiting_runner
+    register(client)
+    conversation = create_conversation(client)
+    run = client.post(f"/api/conversations/{conversation}/runs", json={"message": "wait"}).json()
+    assert (
+        client.post(
+            f"/api/conversations/{conversation}/runs", json={"message": "again"}
+        ).status_code
+        == 409
+    )
+    assert client.delete(f"/api/conversations/{conversation}").status_code == 409
+    assert client.post(f"/api/runs/{run['id']}/cancel").status_code == 200
+    assert client.get(f"/api/runs/{run['id']}").json()["status"] == "cancelled"
+    assert '"type": "done"' in client.get(f"/api/runs/{run['id']}/events").text
+    assert client.delete(f"/api/conversations/{conversation}").status_code == 200
+
+
+def test_restart_marks_stale_jobs_interrupted(client, app):
+    user = register(client)
+    conversation = create_conversation(client)
+    with app.state.session_factory() as db:
+        run = Run(user_id=user["id"], conversation_id=conversation, status="running")
+        doc = Document(
+            user_id=user["id"], name="old.pdf", scope="knowledge", status="indexing", path="missing"
+        )
+        db.add_all([run, doc])
+        db.commit()
+        run_id, doc_id = run.id, doc.id
+    app.state.jobs.recover()
+    assert client.get(f"/api/runs/{run_id}").json()["status"] == "interrupted"
+    assert wait_document(client, doc_id)["status"] == "failed"
+
+
+def test_model_failure_is_not_success_and_does_not_expose_secrets(client, app):
+    async def failed_runner(request):
+        raise RuntimeError("secret-key-do-not-expose")
+        yield
+
+    app.state.jobs.runner = failed_runner
+    register(client)
+    conversation = create_conversation(client)
+    run = client.post(f"/api/conversations/{conversation}/runs", json={"message": "test"}).json()
+    response = client.get(f"/api/runs/{run['id']}/events")
+    assert "secret-key" not in response.text
+    assert '"status": "failed"' in response.text
+    messages = client.get(f"/api/conversations/{conversation}").json()["messages"]
+    assert len(messages) == 2
+    assert messages[-1]["role"] == "assistant"
+    assert "本次研究未完成" in messages[-1]["content"]
+    assert "secret-key" not in messages[-1]["content"]
+
+
+def test_specific_error_survives_terminal_state_and_reload(client, app):
+    async def failed_runner(request):
+        yield {"type": "error", "message": "复核达到轮次上限，已保留执行轨迹。"}
+
+    app.state.jobs.runner = failed_runner
+    register(client)
+    conversation = create_conversation(client)
+    run = client.post(f"/api/conversations/{conversation}/runs", json={"message": "test"}).json()
+    client.get(f"/api/runs/{run['id']}/events")
+    saved = client.get(f"/api/runs/{run['id']}").json()
+    assert saved["status"] == "failed"
+    assert saved["error"] == "复核达到轮次上限，已保留执行轨迹。"
+    messages = client.get(f"/api/conversations/{conversation}").json()["messages"]
+    assert "复核达到轮次上限" in messages[-1]["content"]
+
+
+def test_missing_model_returns_actionable_error(client, app):
+    register(client)
+    app.state.jobs.runner = None
+    conversation = create_conversation(client)
+    response = client.post(f"/api/conversations/{conversation}/runs", json={"message": "test"})
+    assert response.status_code == 503 and "DEEPSEEK_API_KEY" in response.text
+
+
+def test_memory_edit_and_tenant_isolation(client):
+    register(client)
+    row = client.post("/api/memories", json={"kind": "direction", "content": "ECG"}).json()
+    update = client.patch(
+        f"/api/memories/{row['id']}", json={"kind": "project", "content": "ECG self-supervision"}
+    )
+    assert update.status_code == 200 and update.json()["source"] == "manual"
+    client.post("/api/auth/logout")
+    register(client, "other@example.com")
+    assert (
+        client.patch(
+            f"/api/memories/{row['id']}", json={"kind": "project", "content": "overwrite"}
+        ).status_code
+        == 404
+    )
+
+
+def test_zip_skill_is_owned_and_available_to_selected_run(client, app):
+    import io
+    import zipfile
+
+    package = io.BytesIO()
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr(
+            "SKILL.md",
+            "---\nname: zip-review\ndescription: method review\n---\nRead references/method.md",
+        )
+        archive.writestr("references/method.md", "Check independent test data")
+    register(client)
+    result = client.post("/api/skills", files={"file": ("review.zip", package.getvalue())})
+    assert result.status_code == 201
+
+    async def capture(request):
+        skill = next(s for s in request.skills if s["name"] == "zip-review")
+        assert skill["files"]["references/method.md"]["content"] == "Check independent test data"
+        assert sum(bool(s.get("builtin")) for s in request.skills) == 2
+        yield {"type": "delta", "text": "ok"}
+
+    app.state.jobs.runner = capture
+    conversation = create_conversation(client)
+    run = client.post(
+        f"/api/conversations/{conversation}/runs",
+        json={"message": "review", "skill_ids": [result.json()["id"]]},
+    ).json()
+    assert '"status": "completed"' in client.get(f"/api/runs/{run['id']}/events").text
+    assert client.delete(f"/api/skills/{result.json()['id']}").status_code == 200
+
+
+def test_uploads_keep_extensions_and_legacy_repair_is_idempotent(client, app):
+    from pathlib import Path
+
+    from research_agent.maintenance import restore_upload_extensions
+
+    register(client)
+    result = client.post(
+        "/api/documents",
+        data={"scope": "attachment"},
+        files={"files": ("paper.txt", b"original bytes")},
+    ).json()[0]
+    wait_document(client, result["id"])
+    with app.state.session_factory() as db:
+        doc = db.get(Document, result["id"])
+        path = Path(doc.path)
+        assert path.suffix == ".txt"
+        legacy = path.with_suffix("")
+        path.rename(legacy)
+        doc.path = str(legacy)
+        db.commit()
+    assert restore_upload_extensions(app.state.settings, app.state.session_factory) == 1
+    assert path.read_bytes() == b"original bytes"
+    assert restore_upload_extensions(app.state.settings, app.state.session_factory) == 0
+
+
+def test_human_question_resume_freeform_and_trace_ownership(client, app):
+    async def questioning_runner(request):
+        answer = await request.ask_user(
+            {
+                "question": "要分析哪一篇论文？",
+                "reason": "当前没有可识别的文档。",
+                "options": ["给出标题", "给出链接"],
+            }
+        )
+        yield {"type": "delta", "text": f"继续分析：{answer}"}
+
+    app.state.jobs.runner = questioning_runner
+    register(client)
+    conversation = create_conversation(client)
+    run = client.post(f"/api/conversations/{conversation}/runs", json={"message": "分析它"}).json()
+    for _ in range(60):
+        state = client.get(f"/api/runs/{run['id']}").json()
+        if state["status"] == "waiting":
+            break
+        time.sleep(0.02)
+    assert state["question"]["options"] == ["给出标题", "给出链接"]
+    question_id = state["question"]["id"]
+    body = {"question_id": question_id, "answer": "请分析我随后提供的自定义题目"}
+    assert client.post(f"/api/runs/{run['id']}/answers", json=body).status_code == 200
+    events = client.get(f"/api/runs/{run['id']}/events").text
+    assert "clarification_answered" in events and '"status": "completed"' in events
+    assert client.post(f"/api/runs/{run['id']}/answers", json=body).status_code == 409
+    trace = client.get(f"/api/runs/{run['id']}/trace").json()
+    assert any(event["type"] == "clarification" for event in trace)
+    assert "自定义题目" in client.get(f"/api/conversations/{conversation}").text
+    client.post("/api/auth/logout")
+    register(client, "bob@example.com")
+    assert client.post(f"/api/runs/{run['id']}/answers", json=body).status_code == 404
+    assert client.get(f"/api/runs/{run['id']}/trace").status_code == 404
+
+
+def test_waiting_question_can_be_cancelled(client, app):
+    async def questioning_runner(request):
+        await request.ask_user(
+            {"question": "哪个？", "reason": "必须确定对象", "options": ["A", "B"]}
+        )
+        yield {"type": "delta", "text": "should not finish"}
+
+    app.state.jobs.runner = questioning_runner
+    register(client)
+    conversation = create_conversation(client)
+    run = client.post(f"/api/conversations/{conversation}/runs", json={"message": "wait"}).json()
+    for _ in range(60):
+        state = client.get(f"/api/runs/{run['id']}").json()
+        if state["status"] == "waiting":
+            break
+        time.sleep(0.02)
+    assert client.post(f"/api/runs/{run['id']}/cancel").status_code == 200
+    assert client.get(f"/api/runs/{run['id']}").json()["status"] == "cancelled"
+    assert not app.state.jobs.answers

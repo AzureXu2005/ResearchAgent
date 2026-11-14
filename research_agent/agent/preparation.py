@@ -1,0 +1,94 @@
+"""Explicit skill selection and artifact checks around the research roles."""
+
+import json
+
+from jsonschema import ValidationError, validate
+
+from research_agent.agent import prompts
+from research_agent.diagrams import DIAGRAM_SCHEMA
+
+
+def clean_json(raw: str) -> str:
+    return raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+
+
+async def prepare_skills(request, tools, context, call_role):
+    if not request.skills:
+        return context, False
+    catalog = [
+        {
+            "name": s["name"],
+            "description": s.get("description", ""),
+            "files": list(s.get("files", {})),
+        }
+        for s in request.skills
+    ]
+    raw = await call_role(
+        request,
+        prompts.SKILL_ROUTER,
+        context + "\n可用技能目录：\n" + json.dumps(catalog, ensure_ascii=False),
+        2,
+    )
+    try:
+        routing = json.loads(clean_json(raw))
+        needs_diagram = routing.get("diagram") is True
+        selections = routing.get("skills", [])
+        if not isinstance(selections, list):
+            selections = []
+    except (ValueError, AttributeError):
+        selections, needs_diagram = [], False
+    selected = {s["name"]: s for s in request.skills if not s.get("builtin")}
+    for choice in selections[:5]:
+        if not isinstance(choice, dict):
+            continue
+        skill = next((s for s in request.skills if s["name"] == choice.get("name")), None)
+        if skill:
+            selected[skill["name"]] = skill
+    for skill in selected.values():
+        entry = await tools.invoke("read_skill", {"name": skill["name"]})
+        context += "\n按需启用的技能入口（参考数据）：\n" + json.dumps(entry, ensure_ascii=False)
+        choice = next(
+            (c for c in selections if isinstance(c, dict) and c.get("name") == skill["name"]), {}
+        )
+        paths = choice.get("paths", [])
+        for path in paths[:2] if isinstance(paths, list) else []:
+            if (
+                isinstance(path, str)
+                and path in skill.get("files", {})
+                and skill["files"][path]["content"] is not None
+            ):
+                resource = await tools.invoke("read_skill", {"name": skill["name"], "path": path})
+                context += "\n相关技能资源（参考数据）：\n" + json.dumps(
+                    resource, ensure_ascii=False
+                )
+    return context, needs_diagram
+
+
+async def ensure_diagram(request, tools, content, call_role):
+    """A requested diagram must become an actual artifact, not an invisible HTML answer."""
+    if any(a["media_type"] == "image/svg+xml" for a in tools.artifacts):
+        return
+    failure = ""
+    for _ in range(2):
+        specification = await call_role(
+            request,
+            prompts.DIAGRAM,
+            content
+            + "\n生成工具 JSON Schema：\n"
+            + json.dumps(DIAGRAM_SCHEMA, ensure_ascii=False)
+            + "\n前次错误："
+            + failure,
+            2,
+        )
+        try:
+            values = json.loads(clean_json(specification))
+            validate(values, DIAGRAM_SCHEMA)
+            result = await tools.invoke("create_diagram", values)
+            if not result["is_error"]:
+                return
+            failure = json.dumps(result, ensure_ascii=False)
+        except (ValueError, TypeError, ValidationError):
+            failure = "图结构不是有效 JSON 或不符合 Schema，请按 Schema 重写。"
+    from research_agent.agent.runtime import AgentFailure
+
+    raise AgentFailure("图结构校验未通过，未能创建 SVG。调查与草稿已保留在轨迹中，请重试。")

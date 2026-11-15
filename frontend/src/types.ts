@@ -1,6 +1,6 @@
 export interface User { id: string; name: string; email: string }
 export interface Message { id: string; role: string; content: string; created_at?: string }
-export interface Artifact { id: string; name: string; media_type: string; url?: string }
+export interface Artifact { id: string; name: string; media_type: string; url?: string; preview_url?: string }
 export interface Run { id: string; status: string; error?: string }
 export interface Clarification { id: string; question: string; reason: string; options: string[] }
 export interface Conversation {

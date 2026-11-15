@@ -38,6 +38,7 @@ class JobManager:
         self.semaphore = asyncio.Semaphore(settings.max_concurrent_runs)
         self.ingest_semaphore = asyncio.Semaphore(2)
         self.answers: dict[str, asyncio.Future] = {}
+        self.memory_locks: dict[str, asyncio.Lock] = {}
 
     def recover(self):
         with self.sessions() as db:
@@ -92,6 +93,20 @@ class JobManager:
             if run:
                 run.status, run.error = status, error
                 db.commit()
+
+
+    async def update_memory(self, request):
+        from research_agent.agent.runtime import remember_after_reply
+
+        try:
+            from research_agent.memory import consolidate_memories
+
+            lock = self.memory_locks.setdefault(request.user_id, asyncio.Lock())
+            async with lock, asyncio.timeout(90):
+                await remember_after_reply(request)
+                await consolidate_memories(self.sessions, request)
+        except Exception:
+            logger.warning("Background memory update failed")
 
     async def execute(self, run_id: str, request):
         text_parts: list[str] = []
@@ -172,6 +187,9 @@ class JobManager:
                     )
                 db.add(RunEvent(run_id=run_id, data={"type": "done", "status": run.status}))
                 db.commit()
+
+        if not failed and text_parts and request.remember:
+            self.start(f"memory:{run_id}", self.update_memory(request))
 
     @staticmethod
     async def _watch_active(request, worker):
@@ -265,6 +283,11 @@ class JobManager:
             raise ValueError("生成文件过大")
         name = Path(str(event.get("name", "result.txt")).replace("\\", "/")).name[:240]
         media_type = "image/svg+xml" if name.lower().endswith(".svg") else "text/plain"
+        if name.lower().endswith(".drawio"):
+            from defusedxml import ElementTree
+
+            ElementTree.fromstring(content)
+            media_type = "application/vnd.jgraph.mxfile"
         if media_type == "image/svg+xml":
             from defusedxml import ElementTree
 
@@ -326,6 +349,9 @@ class JobManager:
                 if cached:
                     pages = [Page(**page) for page in cached]
                 else:
+                    from research_agent.storage import FileStore
+
+                    await asyncio.to_thread(FileStore(self.settings).ensure_local, Path(path))
                     data = await asyncio.to_thread(Path(path).read_bytes)
                     pages = await asyncio.to_thread(extract_document, data, name)
                 chunks = await asyncio.to_thread(chunk_pages, pages)

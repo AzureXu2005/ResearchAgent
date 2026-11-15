@@ -31,6 +31,7 @@ from research_agent.models import (
 )
 from research_agent.retrieval import KnowledgeStore
 from research_agent.skills import MAX_PACKAGE_BYTES, builtin_skills, parse_package
+from research_agent.storage import FileStore, StorageError
 
 router = APIRouter(prefix="/api", tags=["workspace"])
 
@@ -51,7 +52,12 @@ def document_data(doc):
 
 
 def artifact_data(artifact):
-    return {**public(artifact, "id name media_type"), "url": f"/api/artifacts/{artifact.id}"}
+    data = {**public(artifact, "id name media_type"), "url": f"/api/artifacts/{artifact.id}"}
+    if artifact.media_type == "application/vnd.jgraph.mxfile":
+        from defusedxml import ElementTree
+
+        data["preview_url"] = ElementTree.fromstring(artifact.content).get("data-preview-url")
+    return data
 
 
 class ConversationInput(BaseModel):
@@ -445,8 +451,8 @@ async def upload_documents(
             folder = settings.data_dir.resolve() / "uploads" / user.id
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / (document_id + Path(name).suffix.lower())
-            await asyncio.to_thread(path.write_bytes, data)
             saved_paths.append(path)
+            await asyncio.to_thread(FileStore(settings).put, path, data)
             row = Document(
                 id=document_id,
                 user_id=user.id,
@@ -458,10 +464,17 @@ async def upload_documents(
             db.add(row)
             rows.append(row)
         db.commit()
-    except BaseException:
+    except BaseException as exc:
         db.rollback()
         for path in saved_paths:
-            path.unlink(missing_ok=True)
+            if path.is_file():
+                try:
+                    await asyncio.to_thread(FileStore(settings).delete, path)
+                except Exception:
+                    # Keep the cache for reconciliation if remote cleanup is unavailable.
+                    pass
+        if isinstance(exc, StorageError):
+            raise HTTPException(503, str(exc)) from None
         raise
     finally:
         for file in files:
@@ -489,9 +502,10 @@ async def retry_document(
 
 @router.get("/documents/{document_id}/download")
 def download_document(
-    document_id: str, user: User = Depends(current_user), db: Session = Depends(database)
+    document_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(database)
 ):
     doc = owned(db, Document, document_id, user.id)
+    FileStore(request.app.state.settings).ensure_local(Path(doc.path))
     if not Path(doc.path).is_file():
         raise HTTPException(404, "原始文件不存在")
     return FileResponse(doc.path, filename=doc.name, media_type="application/octet-stream")
@@ -519,7 +533,7 @@ async def delete_document(
             doc.status, doc.error = "failed", "远程索引删除失败，请检查 Qdrant 配置后重试删除。"
             db.commit()
             raise HTTPException(503, doc.error) from None
-    Path(doc.path).unlink(missing_ok=True)
+    await asyncio.to_thread(FileStore(settings).delete, Path(doc.path))
     db.delete(doc)
     db.commit()
     return {"ok": True}
@@ -540,6 +554,7 @@ def skills(user: User = Depends(current_user), db: Session = Depends(database)):
 
 @router.post("/skills", status_code=201)
 async def upload_skill(
+    request: Request,
     file: UploadFile = File(...),
     user: User = Depends(current_user),
     db: Session = Depends(database),
@@ -561,6 +576,15 @@ async def upload_skill(
     row = Skill(user_id=user.id, **{key: parsed[key] for key in ("name", "description", "content")})
     db.add(row)
     db.flush()
+    # Keep the original package, including binary resources and upstream metadata.
+    archive_folder = request.app.state.settings.data_dir.resolve() / "skills" / user.id
+    archive_folder.mkdir(parents=True, exist_ok=True)
+    archive_path = archive_folder / (row.id + Path(file.filename or "SKILL.md").suffix.lower())
+    try:
+        await asyncio.to_thread(FileStore(request.app.state.settings).put, archive_path, data)
+    except StorageError as exc:
+        db.rollback()
+        raise HTTPException(503, str(exc)) from None
     db.add_all(
         [
             SkillResource(skill_id=row.id, path=path, **resource)
@@ -573,13 +597,32 @@ async def upload_skill(
 
 @router.delete("/skills/{skill_id}")
 def delete_skill(
-    skill_id: str, user: User = Depends(current_user), db: Session = Depends(database)
+    skill_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(database)
 ):
     row = owned(db, Skill, skill_id, user.id)
+    folder = request.app.state.settings.data_dir / "skills" / user.id
+    for suffix in (".md", ".zip"):
+        path = folder / (row.id + suffix)
+        FileStore(request.app.state.settings).delete(path)
     db.execute(delete(SkillResource).where(SkillResource.skill_id == skill_id))
     db.delete(row)
     db.commit()
     return {"ok": True}
+
+
+@router.get("/skills/{skill_id}/download")
+def download_skill(skill_id: str, request: Request, user: User = Depends(current_user),
+                   db: Session = Depends(database)):
+    row = owned(db, Skill, skill_id, user.id)
+    folder = request.app.state.settings.data_dir / "skills" / user.id
+    store = FileStore(request.app.state.settings)
+    for suffix in (".zip", ".md"):
+        path = folder / (row.id + suffix)
+        if not path.is_file() and store.bucket and store.bucket.object_exists(store.key(path)):
+            store.ensure_local(path)
+        if path.is_file():
+            return FileResponse(path, filename=row.name + suffix)
+    raise HTTPException(404, "旧技能未保留原始包，请重新上传以保留完整原件。")
 
 
 @router.get("/memories")

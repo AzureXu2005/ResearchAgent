@@ -38,11 +38,11 @@ async def test_all_four_agents_execute_and_only_reviewed_answer_is_released(
         request, role_prompt, content, max_turns, tools=None, allow_artifacts=False
     ):
         calls.append(role_prompt)
-        return ["plan", "evidence", "draft", "verified answer"][len(calls) - 1]
+        return ["plan", "evidence", "analysis", "draft", "verified answer"][len(calls) - 1]
 
     monkeypatch.setattr("research_agent.agent.runtime.call_role", fake_role)
     events = [event async for event in run_agent(request_data)]
-    assert len(calls) == 4
+    assert len(calls) == 5
     assert [event["text"] for event in events if event["type"] == "delta"] == ["verified answer"]
     assert events[-1] == {"type": "done"}
     assert [event["stage"] for event in events if event["type"] == "status"] == [

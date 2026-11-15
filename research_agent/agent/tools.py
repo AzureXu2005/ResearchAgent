@@ -189,6 +189,12 @@ class RunTools:
 
             return read_skill_resource(skill, args.get("path", "SKILL.md"), args.get("offset", 0))
         if name == "create_diagram":
+            if self.request.settings.drawio_mcp_entry:
+                from research_agent.drawio import create_drawio
+
+                content = await create_drawio(self.request.settings, args)
+                filename = PurePath(args.get("name", "model-diagram.svg")).stem + ".drawio"
+                return await self.artifact(filename, "application/vnd.jgraph.mxfile", content)
             content = render_diagram(
                 args["title"], args["nodes"], args.get("edges", []), args.get("description", "")
             )

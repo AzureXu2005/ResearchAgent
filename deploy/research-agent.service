@@ -1,0 +1,19 @@
+[Unit]
+Description=ResearchAgent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=researchagent
+Group=researchagent
+WorkingDirectory=/srv/researchagent/app
+ExecStart=/srv/researchagent/app/.venv/bin/python -m uvicorn research_agent.main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips 127.0.0.1
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=40
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -55,6 +55,7 @@ class AgentRequest:
     ask_user: Callable[[dict], Awaitable[str]] | None = None
     remember: Callable[[list[dict]], Awaitable[int]] | None = None
     waiting: bool = False
+    general_task: bool = False
     event_queue: asyncio.Queue | None = field(default=None, repr=False)
 
 
@@ -159,6 +160,8 @@ async def _query_role(
             functions = [
                 f for f in functions if f.name in {"ask_user", "list_documents", "read_skill"}
             ]
+        if role_prompt == prompts.GENERAL:
+            functions = [f for f in functions if f.name in {"search_web", "fetch_page", "ask_user"}]
         agent = Agent(
             name=role_name(role_prompt),
             instructions=role_prompt,
@@ -168,7 +171,8 @@ async def _query_role(
             ),
             model_settings=ModelSettings(
                 parallel_tool_calls=False,
-                extra_body={"thinking": {"type": "disabled"}},
+                extra_body={"thinking": {"type": "enabled" if not functions and role_prompt in
+                    {prompts.REVIEWER, prompts.COMPACTOR, prompts.DIAGRAM, prompts.DEEP_ANALYSIS} else "disabled"}},
             ),
             tools=functions,
         )
@@ -226,6 +230,8 @@ def role_name(prompt: str) -> str:
         ("MEMORY", "长期记忆"),
         ("SKILL_ROUTER", "技能选择"),
         ("DIAGRAM", "图形结构设计"),
+        ("GENERAL", "日常问答"),
+        ("DEEP_ANALYSIS", "深度分析"),
     ]:
         if prompt == getattr(prompts, key):
             return label
@@ -289,6 +295,12 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
     tools = RunTools(request, queue)
     context = await context_for(request, queue)
     context, needs_diagram = await prepare_skills(request, tools, context, call_role)
+    if request.general_task:
+        await queue.put({"type": "status", "stage": "general", "message": "使用日常问答流程；时效性问题按需联网"})
+        answer = await call_role(request, prompts.GENERAL, context, 6, tools)
+        await queue.put({"type": "delta", "text": answer})
+        await queue.put({"type": "done"})
+        return
     await queue.put(
         {"type": "status", "stage": "planning", "message": "规划 agent 正在拆解问题与检索路径"}
     )
@@ -304,6 +316,8 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
         tools,
     )
     evidence_context = context + "\n计划：\n" + plan + "\n调查证据：\n" + investigation
+    analysis = await call_role(request, prompts.DEEP_ANALYSIS, evidence_context, 2)
+    evidence_context += "\n证据分析结论：\n" + analysis
     await queue.put(
         {"type": "status", "stage": "analysis", "message": "分析 agent 正在组织结论、推导与附件"}
     )
@@ -337,37 +351,6 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
     )
     # Final text is released only after the independent reviewer completes.
     await queue.put({"type": "delta", "text": final})
-    if request.remember:
-        try:
-            async with asyncio.timeout(25):
-                raw = await call_role(request, prompts.MEMORY, request.prompt, 2)
-                raw = (
-                    raw.strip()
-                    .removeprefix("```json")
-                    .removeprefix("```")
-                    .removesuffix("```")
-                    .strip()
-                )
-                items = json.loads(raw).get("items", [])
-                if not isinstance(items, list) or any(not isinstance(i, dict) for i in items):
-                    raise ValueError("Invalid memory result")
-                count = await request.remember(items)
-                if count:
-                    await queue.put(
-                        {
-                            "type": "status",
-                            "stage": "memory",
-                            "message": f"已保存 {count} 条长期记忆，可在长期记忆页面编辑或删除",
-                        }
-                    )
-        except Exception:
-            await queue.put(
-                {
-                    "type": "status",
-                    "stage": "memory",
-                    "message": "本轮长期记忆未更新，研究回复已保留",
-                }
-            )
     await queue.put({"type": "done"})
 
 
@@ -412,3 +395,39 @@ async def run_agent(request: AgentRequest) -> AsyncIterator[dict]:
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+
+async def remember_after_reply(request):
+    queue = asyncio.Queue()
+    request.event_queue = None
+    if request.remember:
+        try:
+            async with asyncio.timeout(25):
+                raw = await call_role(request, prompts.MEMORY, request.prompt, 2)
+                raw = (
+                    raw.strip()
+                    .removeprefix("```json")
+                    .removeprefix("```")
+                    .removesuffix("```")
+                    .strip()
+                )
+                items = json.loads(raw).get("items", [])
+                if not isinstance(items, list) or any(not isinstance(i, dict) for i in items):
+                    raise ValueError("Invalid memory result")
+                count = await request.remember(items)
+                if count:
+                    await queue.put(
+                        {
+                            "type": "status",
+                            "stage": "memory",
+                            "message": f"已保存 {count} 条长期记忆，可在长期记忆页面编辑或删除",
+                        }
+                    )
+        except Exception:
+            await queue.put(
+                {
+                    "type": "status",
+                    "stage": "memory",
+                    "message": "本轮长期记忆未更新，研究回复已保留",
+                }
+            )

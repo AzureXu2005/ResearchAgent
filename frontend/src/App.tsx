@@ -71,7 +71,7 @@ export default function App() {
     return () => clearInterval(timer);
   }, [user, documents, loadDocuments]);
 
-  const navigate = (next: Page) => { setPage(next); setSidebarOpen(false); setError(''); };
+  const navigate = (next: Page) => { setPage(next); setSidebarOpen(false); setError(''); if (next === 'memories') void api<Memory[]>('/memories').then(setMemories).catch(err => setError(errorMessage(err))); };
   const newResearch = () => { setConversation(null); setSelected(null); selectedRef.current = null; setWorkspaceKey(value => value + 1); navigate('research'); };
   async function createConversation() {
     const created = await post<Conversation>('/conversations', {});

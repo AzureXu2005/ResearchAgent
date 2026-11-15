@@ -31,6 +31,7 @@ async def prepare_skills(request, tools, context, call_role):
     )
     try:
         routing = json.loads(clean_json(raw))
+        request.general_task = routing.get("mode") == "general" and not request.documents
         needs_diagram = routing.get("diagram") is True
         selections = routing.get("skills", [])
         if not isinstance(selections, list):
@@ -66,7 +67,7 @@ async def prepare_skills(request, tools, context, call_role):
 
 async def ensure_diagram(request, tools, content, call_role):
     """A requested diagram must become an actual artifact, not an invisible HTML answer."""
-    if any(a["media_type"] == "image/svg+xml" for a in tools.artifacts):
+    if any(a["media_type"] in {"image/svg+xml", "application/vnd.jgraph.mxfile"} for a in tools.artifacts):
         return
     failure = ""
     for _ in range(2):

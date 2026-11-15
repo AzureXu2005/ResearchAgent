@@ -17,6 +17,7 @@ export function ArtifactList({ artifacts }: { artifacts: Artifact[] }) {
   if (!artifacts.length) return null;
   return <section className="artifacts"><h3>研究产物 <small>{artifacts.length}</small></h3>{artifacts.map(item => <details className="artifact" key={item.id}>
     <summary><FileText size={16} />{item.name}</summary>
+    {item.preview_url && <><iframe title={item.name} src={item.preview_url} loading="lazy" sandbox="allow-scripts allow-same-origin allow-downloads allow-popups" style={{width:'100%',height:260,border:0}} /><a className="text-button" href={item.preview_url} target="_blank" rel="noreferrer">在 draw.io 查看、编辑和导出 SVG</a></>}
     {item.media_type === 'image/svg+xml' && <><img src={`/api/artifacts/${item.id}`} alt={item.name} loading="lazy" /><a className="text-button" href={`/api/artifacts/${item.id}`} target="_blank" rel="noreferrer">放大查看</a></>}
     <a className="text-button" href={`/api/artifacts/${item.id}?download=true`} download><Download size={16} />下载文件</a>
   </details>)}</section>;

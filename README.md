@@ -1,7 +1,17 @@
 # ResearchAgent
 
 面向文献深度调研的多用户网页 Agent，同时支持代码生成、公式推导、思路整理和 SVG 模型图。
-主要业务使用 Python。当前交付为本地运行版本，不包含服务器部署。
+主要业务使用 Python。提供本地运行版本及单机服务器部署模板，尚未在你的服务器上部署。
+
+服务器部署说明与可复用配置见 [部署指南](docs/deployment.md)、`deploy/nginx.conf`、
+`deploy/research-agent.service`。支持 Git 发布、Nginx 按 IP 反向代理；当前仍只运行一个 API worker。
+
+2026-11-15 更新：上传原件支持 OSS 私有存储（本地保留处理缓存），技能保留完整原始 MD/ZIP。
+内置技能明确标记为本项目中文适配版，不是上游原文；用户技能按原文与目录读取。
+绘图接入官方自托管 draw.io MCP，交付可编辑 .drawio，页面预览并可在编辑器导出 SVG。
+回答完成后执行后台记忆提取和语义去重，保留人工记录，删除前保存 `data/memory-audit/` 审计副本。
+后台任务目前随 API 进程运行，重启可能中断整理，下一轮回复会重新检查；多实例需外部队列。
+任务先分流：日常问答按需联网，科研任务进入研究流水线；证据深度分析使用 DeepSeek 思考模式。
 
 技术组合：**FastAPI + OpenAI Agents SDK + DeepSeek + SQLAlchemy/SQLite + Qdrant Cloud + React/TypeScript**。
 SDK 通过 `OpenAIChatCompletionsModel` 调用 DeepSeek 的 OpenAI 兼容接口，不需要 OpenAI 模型密钥。

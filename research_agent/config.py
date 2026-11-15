@@ -14,6 +14,14 @@ class Settings(BaseSettings):
     secure_cookies: bool = False
     session_days: int = 7
     max_upload_mb: int = 25
+    oss_access_key_id: str = ""
+    oss_access_key_secret: str = ""
+    oss_bucket: str = ""
+    oss_region: str = ""
+    oss_endpoint: str = ""
+    oss_prefix: str = ""
+    drawio_mcp_entry: str = ""
+    drawio_base_url: str = "https://app.diagrams.net/"
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-flash"

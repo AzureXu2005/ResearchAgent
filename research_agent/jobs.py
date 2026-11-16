@@ -107,6 +107,15 @@ class JobManager:
         except Exception:
             logger.warning("Background memory update failed")
 
+    async def update_context(self, request, final_text):
+        from research_agent.agent.runtime import remember_context_after_reply
+
+        try:
+            async with asyncio.timeout(75):
+                await remember_context_after_reply(request, final_text)
+        except Exception:
+            logger.warning("Background context notes update failed")
+
     async def execute(self, run_id: str, request):
         text_parts: list[str] = []
         failed = False
@@ -189,8 +198,12 @@ class JobManager:
                 db.add(RunEvent(run_id=run_id, data={"type": "done", "status": run.status}))
                 db.commit()
 
-        if not failed and text_parts and request.remember:
-            self.start(f"memory:{run_id}", self.update_memory(request))
+        if not failed and text_parts:
+            final_text = "".join(text_parts)
+            if request.remember:
+                self.start(f"memory:{run_id}", self.update_memory(request))
+            # Durable per-conversation context notes, loaded selectively next turn.
+            self.start(f"context:{run_id}", self.update_context(request, final_text))
 
     @staticmethod
     async def _watch_active(request, worker):

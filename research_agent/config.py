@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     embedding_batch_size: int = Field(default=10, ge=1, le=256)
     agent_timeout_seconds: int = 600
     agent_max_turns: int = 30
+    agent_search_call_limit: int = Field(default=6, ge=1, le=100)
+    agent_tool_call_limit: int = Field(default=90, ge=10, le=2000)
+    agent_delegation_limit: int = Field(default=6, ge=0, le=50)
+    read_window_chars: int = Field(default=18000, ge=1000, le=100000)
     context_budget_chars: int = 48000
     max_concurrent_runs: int = 3
 

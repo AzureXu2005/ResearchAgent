@@ -29,34 +29,27 @@ def request_data(tmp_path):
     )
 
 
-async def test_all_four_agents_execute_and_only_reviewed_answer_is_released(
-    request_data, monkeypatch
-):
+async def test_supervisor_decides_steps_and_answer_is_released(request_data, monkeypatch):
+    from research_agent.agent import prompts
+
     calls = []
 
-    async def fake_role(
-        request, role_prompt, content, max_turns, tools=None, allow_artifacts=False
-    ):
+    async def fake_role(request, role_prompt, content, max_turns, tools=None, allow_artifacts=False, deny=frozenset()):
         calls.append(role_prompt)
-        return [
-            '{"mode":"research","skills":[],"diagram":false}',
-            "plan",
-            "evidence",
-            "draft",
-            "verified answer",
-        ][len(calls) - 1]
+        if len(calls) == 1:
+            return '{"mode":"research","skills":[],"diagram":false}'
+        return "自主完成的研究答案"
 
     monkeypatch.setattr("research_agent.agent.runtime.call_role", fake_role)
     events = [event async for event in run_agent(request_data)]
-    assert len(calls) == 5
-    assert [event["text"] for event in events if event["type"] == "delta"] == ["verified answer"]
+    assert len(calls) == 2
+    assert calls[0] == prompts.SKILL_ROUTER
+    assert calls[1] == prompts.SUPERVISOR
+    assert [event["text"] for event in events if event["type"] == "delta"] == ["自主完成的研究答案"]
     assert events[-1] == {"type": "done"}
     assert [event["stage"] for event in events if event["type"] == "status"] == [
         "routing",
-        "planning",
-        "research",
-        "analysis",
-        "review",
+        "supervising",
     ]
 
 
@@ -257,19 +250,28 @@ async def test_real_openai_runner_uses_deepseek_chat_and_executes_function(
     assert any(e["type"] == "step_end" and e["output"] == [] for e in events)
 
 
-async def test_planner_cannot_consume_research_tools(request_data, monkeypatch):
+async def test_supervisor_receives_full_tool_set_and_live_budget(request_data, monkeypatch):
     from types import SimpleNamespace
 
     from research_agent.agent import prompts
 
+    captured = {}
+
     async def run(agent, **kwargs):
-        names = {tool.name for tool in agent.tools}
-        assert names == {"ask_user", "list_documents", "read_skill"}
-        return SimpleNamespace(final_output="scope and plan")
+        captured["tools"] = {tool.name for tool in agent.tools}
+        captured["instructions"] = agent.instructions
+        return SimpleNamespace(final_output="answer")
 
     monkeypatch.setattr("research_agent.agent.runtime.Runner.run", run)
     tools = RunTools(request_data, asyncio.Queue())
-    assert await _query_role(request_data, prompts.PLANNER, "Plan", 4, tools) == "scope and plan"
+    assert await _query_role(request_data, prompts.SUPERVISOR, "Task", 4, tools, True) == "answer"
+    assert {"read_document", "search_web", "delegate_task", "create_diagram"} <= captured["tools"]
+    context = SimpleNamespace(usage=SimpleNamespace(requests=3))
+    tools.search_calls = 5
+    instruction_text = captured["instructions"](context, None)
+    assert "[本轮预算]" in instruction_text
+    assert "剩余模型轮次：1" in instruction_text
+    assert "剩余搜索次数：1" in instruction_text
 
 
 async def test_relevance_assessment_requires_real_source_and_hard_constraints(request_data):
@@ -359,11 +361,11 @@ async def test_diagram_failure_keeps_research_reply(request_data, monkeypatch):
     async def diagram(*args):
         raise runtime.AgentFailure("Invalid diagram")
 
-    async def role(request, prompt, content, *args):
-        if prompt == prompts.REVIEWER:
-            assert "SVG 生成未通过校验" in content
-            return "研究答案；图生成失败，可以重试。"
-        return "Evidence and draft"
+    async def role(request, prompt, content, *args, **kwargs):
+        if prompt == prompts.SKILL_ROUTER:
+            return '{"mode":"research","skills":[],"diagram":true}'
+        assert prompt == prompts.SUPERVISOR
+        return "研究答案；图生成失败，可以重试。"
 
     monkeypatch.setattr(runtime, "prepare_skills", prepare)
     monkeypatch.setattr(runtime, "ensure_diagram", diagram)
@@ -374,26 +376,41 @@ async def test_diagram_failure_keeps_research_reply(request_data, monkeypatch):
     while not queue.empty():
         events.append(await queue.get())
     assert any(e.get("text", "").startswith("研究答案") for e in events)
+    assert any(
+        e.get("type") == "status" and "SVG 生成未通过校验" in e.get("message", "") for e in events
+    )
     assert events[-1]["type"] == "done"
 
 
-async def test_reviewer_failure_delivers_saved_draft(request_data, monkeypatch):
+async def test_supervisor_failure_does_not_leak_provider_errors(request_data, monkeypatch):
     from research_agent.agent import prompts, runtime
 
     async def role(request, prompt, *args):
         if prompt == prompts.SKILL_ROUTER:
-            return '{"mode":"research","skills":[]}'
-        if prompt == prompts.REVIEWER:
-            raise TimeoutError("private provider error")
-        if prompt == prompts.SYNTHESIZER:
-            return "已根据第3页解释输入和输出。"
-        return "原文证据，第3页。"
+            return '{"mode":"research","skills":[],"diagram":false}'
+        raise TimeoutError("private provider error")
 
     monkeypatch.setattr(runtime, "call_role", role)
     events = [e async for e in runtime.run_agent(request_data)]
-    assert events[-1] == {"type": "done"}
-    assert "已根据第3页" in next(e["text"] for e in events if e["type"] == "delta")
+    assert events[-1]["type"] == "error"
     assert "private provider" not in json.dumps(events)
+
+
+async def test_supervisor_checkpoint_is_delivered_on_failure(request_data, monkeypatch):
+    from research_agent.agent import prompts, runtime
+
+    request_data.checkpoint = "已取得的部分研究结果"
+    request_data.settings.deepseek_api_key = "test"
+
+    async def role(request, prompt, *args):
+        if prompt == prompts.SKILL_ROUTER:
+            return '{"mode":"research","skills":[],"diagram":false}'
+        raise runtime.AgentFailure("阶段失败")
+
+    monkeypatch.setattr(runtime, "call_role", role)
+    events = [e async for e in runtime.run_agent(request_data)]
+    assert any(e["type"] == "delta" and "已取得的部分研究结果" in e["text"] for e in events)
+    assert events[-1]["type"] == "done"
 
 
 async def test_disabled_all_skills_still_routes_general(request_data):
@@ -406,6 +423,32 @@ async def test_disabled_all_skills_still_routes_general(request_data):
     await prepare_skills(request_data, tools, "你好", route)
     assert request_data.general_task
     assert tools.calls == 0
+
+
+async def test_search_limit_is_configurable(request_data, monkeypatch):
+    request_data.settings.agent_search_call_limit = 2
+    tools = RunTools(request_data, asyncio.Queue())
+
+    async def search(query, count):
+        return [{"title": "hit", "url": "https://e.org/p", "text": "t"}]
+
+    monkeypatch.setattr(tools.provider, "search", search)
+    await tools.invoke("search_web", {"query": "q1"})
+    await tools.invoke("search_web", {"query": "q2"})
+    result = await tools.invoke("search_web", {"query": "q3"})
+    assert result["is_error"]
+    assert "已完成2次搜索" in result["content"][0]["text"]
+
+
+async def test_read_window_is_configurable(request_data):
+    request_data.settings.read_window_chars = 100
+    request_data.documents = [{"id": "mine", "name": "p.txt", "text": "内容" * 200}]
+    tools = RunTools(request_data, asyncio.Queue())
+    result = await tools.dispatch("read_document", {"document_id": "mine"})
+    assert len(result["text"]) == 100
+    assert result["has_more"] is True
+    result = await tools.dispatch("read_document", {"document_id": "mine", "offset": 100})
+    assert result["offset"] == 100
 
 
 async def test_search_count_cache_and_soft_stop(request_data, monkeypatch):
@@ -452,3 +495,125 @@ def test_every_tool_parameter_has_description_and_search_count(request_data):
         check(schema)
         if name in {"search_web", "search_arxiv"}:
             assert schema["properties"]["count"]["default"] == 5
+
+
+async def test_delegate_task_runs_specialist_with_scoped_tools(request_data, monkeypatch):
+    from research_agent.agent import prompts, runtime
+
+    calls = []
+
+    async def fake_call(
+        request, role_prompt, content, max_turns, tools=None, allow_artifacts=False, deny=frozenset()
+    ):
+        calls.append((role_prompt, max_turns, deny, tools is not None))
+        return "调查结果：证据X"
+
+    monkeypatch.setattr(runtime, "call_role", fake_call)
+    tools = RunTools(request_data, asyncio.Queue())
+    result = await tools.dispatch(
+        "delegate_task", {"task_type": "investigate", "task": "检索ECG自监督方法"}
+    )
+    assert result["output"] == "调查结果：证据X"
+    role_prompt, max_turns, deny, has_tools = calls[0]
+    assert role_prompt == prompts.INVESTIGATOR
+    assert max_turns == 8
+    assert deny == {"delegate_task", "ask_user"}
+    assert has_tools
+    assert tools.delegations == 1
+    error = await tools.invoke("delegate_task", {"task_type": "unknown", "task": "x"})
+    assert error["is_error"]
+
+
+async def test_search_nudges_agent_toward_attached_documents(request_data, monkeypatch):
+    request_data.documents = [{"id": "mine", "name": "paper.pdf", "text": "[第 1 页]\n正文"}]
+    tools = RunTools(request_data, asyncio.Queue())
+
+    async def search(query, count):
+        return [{"title": "hit", "url": "https://e.org/p", "text": "t"}]
+
+    monkeypatch.setattr(tools.provider, "search", search)
+    first = await tools.dispatch("search_web", {"query": "ECG"})
+    assert "notice" in first
+    assert first["results"][0]["title"] == "hit"
+    tools.document_reads = 1  # simulate that the agent read the attachment first
+    second = await tools.dispatch("search_web", {"query": "ECG followup"})
+    assert "notice" not in second
+
+
+async def test_create_diagram_always_delivers_svg_artifact(request_data):
+    tools = RunTools(request_data, asyncio.Queue())
+    result = await tools.dispatch(
+        "create_diagram",
+        {
+            "title": "Model",
+            "name": "model.svg",
+            "nodes": [{"id": "a", "label": "A", "stage": 0, "lane": 0}],
+            "edges": [],
+        },
+    )
+    assert result["svg"]["status"] == "created"
+    assert tools.artifacts[0]["media_type"] == "image/svg+xml"
+    assert "<svg" in tools.artifacts[0]["content"]
+    assert "drawio" not in result  # draw.io not configured in test settings
+
+
+async def test_context_notes_persist_dedupe_and_load_relevantly(request_data, tmp_path):
+    from research_agent.agent.context_store import append_notes, load_relevant_notes
+
+    request_data.workspace = tmp_path
+    assert await load_relevant_notes(request_data, 4000) == ([], "")
+    assert (
+        append_notes(
+            request_data.workspace,
+            [
+                {"type": "conclusion", "content": "ECG论文的AUROC为85.78，见第8页Table 5", "evidence": "85.78"},
+                {"type": "fact", "content": "周末天气话题", "evidence": "天气"},
+            ],
+        )
+        == 2
+    )
+    request_data.prompt = "该论文的AUROC是多少"
+    selected, _ = await load_relevant_notes(request_data, 4000)
+    assert len(selected) == 1
+    assert "AUROC" in selected[0]["content"]
+    assert (
+        append_notes(
+            request_data.workspace,
+            [{"type": "fact", "content": "ECG论文的AUROC为85.78，见第8页Table 5", "evidence": "x"}],
+        )
+        == 0
+    )
+
+
+async def test_remember_context_after_reply_persists_validated_notes(
+    request_data, monkeypatch, tmp_path
+):
+    import json as jsonlib
+
+    from research_agent.agent import prompts, runtime
+
+    request_data.workspace = tmp_path
+
+    async def fake_role(request, role_prompt, content, max_turns, *args, **kwargs):
+        assert role_prompt == prompts.CONTEXT_NOTE
+        return jsonlib.dumps(
+            {
+                "items": [
+                    {
+                        "type": "conclusion",
+                        "content": "模型在三尺度消融平均AUROC 85.78",
+                        "evidence": "平均AUROC 85.78",
+                    },
+                    {"type": "fact", "content": "伪造：不在回答中", "evidence": "不存在的内容"},
+                ]
+            }
+        )
+
+    monkeypatch.setattr(runtime, "call_role", fake_role)
+    count = await runtime.remember_context_after_reply(
+        request_data, "最终回答：平均AUROC 85.78（第8页）"
+    )
+    assert count == 1
+    persisted = (tmp_path / "context-notes.jsonl").read_text(encoding="utf-8")
+    assert "85.78" in persisted
+    assert "伪造" not in persisted

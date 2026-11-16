@@ -1,7 +1,20 @@
-"""Deterministic, escaped SVG graphs with explicit stages, branches and labelled edges."""
+"""Deterministic, escaped SVG graphs with explicit stages, branches and labelled edges.
+
+Edge routing keeps every horizontal segment inside box-free tracks (above the first
+lane, in the gaps between lanes, or below the last lane), so lines can never cross a
+node box; each segment is registered and later segments pick the nearest free track,
+so overlapping lines are avoided deterministically.
+"""
 
 import html
 import unicodedata
+
+NODE_W = 240
+NODE_H = 150
+STAGE_GAP = 400
+LANE_GAP = 235
+TOP = 110
+TRACK_STEP = 14
 
 
 def lines(text: str, width: int) -> list[str]:
@@ -15,6 +28,18 @@ def lines(text: str, width: int) -> list[str]:
             line += char
             used += size
     return result + [line]
+
+
+def _tracks(lane_count: int) -> list[float]:
+    """Box-free horizontal tracks: above the first lane, inside each inter-lane gap,
+    and below the last lane. Node boxes never reach these bands."""
+    tracks = [TOP - 20]
+    for lane in range(1, lane_count):
+        gap_bottom = TOP + lane * LANE_GAP  # top of the lower lane row
+        tracks.extend(gap_bottom - 25 - TRACK_STEP * offset for offset in range(4))
+    last_bottom = TOP + (lane_count - 1) * LANE_GAP + NODE_H
+    tracks.extend(last_bottom + 30 + TRACK_STEP * offset for offset in range(10))
+    return tracks
 
 
 def render_diagram(title: str, nodes: list, edges: list, description: str = "") -> str:
@@ -55,10 +80,11 @@ def render_diagram(title: str, nodes: list, edges: list, description: str = "") 
     stage_values = sorted({n["stage"] for n in parsed.values()})
     lane_values = sorted({n["lane"] for n in parsed.values()})
     positions = {
-        k: (60 + stage_values.index(n["stage"]) * 400, 110 + lane_values.index(n["lane"]) * 235)
+        k: (60 + stage_values.index(n["stage"]) * STAGE_GAP, TOP + lane_values.index(n["lane"]) * LANE_GAP)
         for k, n in parsed.items()
     }
-    width, height = max(640, len(stage_values) * 400 + 80), len(lane_values) * 235 + 160
+    width = max(640, len(stage_values) * STAGE_GAP + 80)
+    height = TOP + (len(lane_values) - 1) * LANE_GAP + NODE_H + 300
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img">',
         f"<title>{html.escape(title)}</title><desc>{html.escape(description[:3000])}</desc>",
@@ -68,12 +94,13 @@ def render_diagram(title: str, nodes: list, edges: list, description: str = "") 
         f'<text x="40" y="40" font-size="22" font-weight="bold">{html.escape(title)}</text>',
         '<text x="40" y="68" font-size="12" fill="#697c94">实线：数据或执行流程　　虚线：训练约束 / 反馈（以边标签为准）</text>',
     ]
-    labels = []
-    for index, value in enumerate(edges):
+    # Validate edges before drawing anything.
+    checked = []
+    for value in edges:
         if isinstance(value, list):
             if len(value) != 2 or any(type(v) is not int for v in value):
                 raise ValueError("连线需要有效的节点索引对。")
-            edge = {"source": str(value[0]), "target": str(value[1])}
+            edge = {"source": str(value[0]), "target": str(value[1]), "label": ""}
         else:
             edge = value
         source, target = edge.get("source"), edge.get("target")
@@ -86,25 +113,122 @@ def render_diagram(title: str, nodes: list, edges: list, description: str = "") 
             or len(label) > 60
         ):
             raise ValueError("连线端点必须存在且不同，边标签最多60字符。")
-        x1, y1 = positions[source]
-        x2, y2 = positions[target]
-        y1 += 75
-        y2 += 75
-        if x2 > x1:
-            sx, tx = x1 + 240, x2
-            if y1 == y2 and x2 - x1 == 400:
-                path = f"M{sx} {y1} H{tx - 5}"
-                lx, ly = (sx + tx) / 2, y1 - 12
-            else:
-                channel = min(y1, y2) - 105 + (index % 3) * 10
-                path = f"M{sx} {y1} H{sx + 25} V{channel} H{tx - 25} V{y2} H{tx - 5}"
-                lx, ly = (sx + tx) / 2, channel - 10
+        checked.append((source, target, label, edge.get("style") == "dashed"))
+    registry: dict[float, list[tuple[float, float]]] = {}
+    track_list = _tracks(len(lane_values))
+    boxes = [(x, y, x + NODE_W, y + NODE_H) for x, y in positions.values()]
+    lane_of = {key: lane_values.index(node["lane"]) for key, node in parsed.items()}
+    outgoing: dict[str, int] = {}
+    incoming: dict[str, int] = {}
+    labels = []
+
+    def crosses_box(y: float, xmin: float, xmax: float) -> bool:
+        return any(
+            xmax + 2 > bx and xmin - 2 < bx2 and y > by - 2 and y < by2 + 2
+            for bx, by, bx2, by2 in boxes
+        )
+
+    def free(y: float, xmin: float, xmax: float) -> bool:
+        return all(
+            other_xmax < xmin - 6 or other_xmin > xmax + 6
+            for other_xmin, other_xmax in registry.get(y, [])
+        )
+
+    def pick_track(ideal: float, xmin: float, xmax: float) -> float:
+        """Nearest free box-free track; when crowded, expand around `ideal` while
+        skipping any channel that would cross a node box."""
+        for candidate in sorted(track_list, key=lambda y: abs(y - ideal)):
+            if free(candidate, xmin, xmax):
+                registry.setdefault(candidate, []).append((xmin, xmax))
+                return candidate
+        shift = 0
+        while shift < 2400:
+            shift += TRACK_STEP
+            for candidate in (ideal + shift, ideal - shift):
+                if crosses_box(candidate, xmin, xmax) or not free(candidate, xmin, xmax):
+                    continue
+                registry.setdefault(candidate, []).append((xmin, xmax))
+                return candidate
+        raise ValueError("连线过于密集，无法排布，请减少节点与连线数量。")
+
+    def slot(base_y: float, xmin: float, xmax: float) -> float:
+        """Pick the free exit/entry height nearest the node center so stubs never
+        coincide with straight lines or each other."""
+        for offset in (0, -30, 30, -60, 60):
+            candidate = base_y + offset
+            if free(candidate, xmin, xmax):
+                return candidate
+        return base_y
+
+    resolved = [
+        (*item, *positions[item[0]], *positions[item[1]]) for item in checked
+    ]  # (source, target, label, dashed, x1, y1, x2, y2)
+    # Pass 1: straight same-row adjacent edges first, so routed edges can avoid them.
+    for index, (source, target, label, dashed, x1, y1, x2, y2) in enumerate(resolved):
+        if not (x2 > x1 and y1 == y2 and x2 - x1 == STAGE_GAP):
+            continue
+        sy = y1 + NODE_H / 2
+        sx, tx = x1 + NODE_W, x2
+        registry.setdefault(sy, []).append((sx, tx - 5))
+        dash_attr = ' stroke-dasharray="6 4"' if dashed else ""
+        out.append(
+            f'<path d="M{sx} {sy} H{tx - 5}" fill="none" stroke="#526e99" stroke-width="1.7"'
+            f' marker-end="url(#arrow)"{dash_attr}/>'
+        )
+        if label:
+            wrapped = lines(label, 20)
+            labels.append(
+                f'<rect x="{(sx + tx) / 2 - 72}" y="{sy - 25}" width="144" '
+                f'height="{len(wrapped) * 16 + 4}" rx="4" fill="white"/>'
+            )
+            labels.extend(
+                f'<text x="{(sx + tx) / 2}" y="{sy - 13 + i * 16}" text-anchor="middle" font-size="11">{html.escape(line)}</text>'
+                for i, line in enumerate(wrapped)
+            )
+    # Pass 2: every routed edge picks free stub slots and a free channel track.
+    outgoing: dict[str, int] = {}
+    incoming: dict[str, int] = {}
+    for index, (source, target, label, dashed, x1, y1, x2, y2) in enumerate(resolved):
+        if x2 > x1 and y1 == y2 and x2 - x1 == STAGE_GAP:
+            continue
+        sy, ty = y1 + NODE_H / 2, y2 + NODE_H / 2
+        outgoing[source] = outgoing.get(source, 0) + 1
+        incoming[target] = incoming.get(target, 0) + 1
+        side_offset = (outgoing[source] % 3) * 10 + lane_of[source] * 8
+        end_offset = (incoming[target] % 3) * 10 + lane_of[target] * 8
+        dash = ' stroke-dasharray="6 4"' if dashed else ""
+        if x2 >= x1:
+            # Forward flow: leave right, travel a free track, enter left.
+            sx, tx = x1 + NODE_W, x2
+            exit_y = slot(sy, sx - 2, sx + 32)
+            entry_y = slot(ty, tx - 32, tx + 2)
+            registry.setdefault(exit_y, []).append((sx - 2, sx + 32))
+            registry.setdefault(entry_y, []).append((tx - 32, tx + 2))
+            xmin = min(sx + 25 + side_offset, tx - 25 - end_offset)
+            xmax = max(sx + 25 + side_offset, tx - 25 - end_offset)
+            ideal = min(y1, y2) - 25  # gap above the lower of the two lanes
+            channel = pick_track(ideal, xmin, xmax)
+            path = (
+                f"M{sx} {exit_y} H{sx + 25 + side_offset} V{channel} "
+                f"H{tx - 25 - end_offset} V{entry_y} H{tx - 5}"
+            )
+            lx, ly = (sx + tx) / 2, channel - 10
         else:
-            sx, tx = x1 + 240, x2 + 240
-            channel = max(y1, y2) + 100 + (index % 3) * 10
-            path = f"M{sx} {y1} H{sx + 35} V{channel} H{tx + 20} V{y2} H{tx + 5}"
+            # Backward/feedback flow: leave right, go below both lanes, re-enter right.
+            sx, tx = x1 + NODE_W, x2 + NODE_W
+            exit_y = slot(sy, sx - 2, sx + 40)
+            entry_y = slot(ty, tx - 2, tx + 28)
+            registry.setdefault(exit_y, []).append((sx - 2, sx + 40))
+            registry.setdefault(entry_y, []).append((tx - 2, tx + 28))
+            xmin = min(sx + 35 + side_offset, tx + 20 + end_offset)
+            xmax = max(sx + 35 + side_offset, tx + 20 + end_offset)
+            ideal = max(y1, y2) + NODE_H + 30
+            channel = pick_track(ideal, xmin, xmax)
+            path = (
+                f"M{sx} {exit_y} H{sx + 35 + side_offset} V{channel} "
+                f"H{tx + 20 + end_offset} V{entry_y} H{tx + 5}"
+            )
             lx, ly = (sx + tx) / 2 + 25, channel - 10
-        dash = ' stroke-dasharray="6 4"' if edge.get("style") == "dashed" else ""
         out.append(
             f'<path d="{path}" fill="none" stroke="#526e99" stroke-width="1.7" marker-end="url(#arrow)"{dash}/>'
         )
@@ -127,7 +251,7 @@ def render_diagram(title: str, nodes: list, edges: list, description: str = "") 
     for key, node in parsed.items():
         x, y = positions[key]
         out.append(
-            f'<rect x="{x}" y="{y}" width="240" height="150" rx="12" fill="{colors.get(node.get("type"), "#f4f7fd")}" stroke="#a8bedc"/>'
+            f'<rect x="{x}" y="{y}" width="{NODE_W}" height="{NODE_H}" rx="12" fill="{colors.get(node.get("type"), "#f4f7fd")}" stroke="#a8bedc"/>'
         )
         group = node.get("group", "")
         if group:

@@ -21,7 +21,10 @@ class RunTools:
         self.artifacts: list[dict] = []
         self.calls = 0
         self.search_calls = 0
+        self.delegations = 0
+        self.document_reads = 0
         self.cache = {}
+        self._search_notice_sent = False
         self._arxiv_lock = asyncio.Lock()
         self._arxiv_last = 0.0
 
@@ -61,7 +64,7 @@ class RunTools:
         await self.queue.put({"type": "status", "stage": "tool", "message": f"正在使用 {name}"})
         error = False
         try:
-            if self.calls > 90:
+            if self.calls > self.request.settings.agent_tool_call_limit:
                 raise ValueError("本轮工具调用已达上限，请使用已有证据完成并注明缺口。")
             network = name in {"search_web", "search_arxiv", "search_tavily", "fetch_page"}
             key = (name, json.dumps(values, sort_keys=True, ensure_ascii=False))
@@ -74,9 +77,11 @@ class RunTools:
                     )
                 if name.startswith("search_") and name != "search_knowledge":
                     self.search_calls += 1
-                    if self.search_calls > 6:
+                    if self.search_calls > self.request.settings.agent_search_call_limit:
                         self.request.stop_research = True
-                        raise ValueError("已完成6次搜索，请停止扩展，按已有证据回答。")
+                        raise ValueError(
+                            f"已完成{self.request.settings.agent_search_call_limit}次搜索，请停止扩展，按已有证据回答。"
+                        )
                 payload = await self.dispatch(name, values)
                 if network:
                     self.cache[key] = payload
@@ -97,8 +102,11 @@ class RunTools:
             raise
         except (ValueError, ProviderError) as exc:
             payload, error = {"error": str(exc)}, True
-        except Exception:
-            payload, error = {"error": "工具暂时不可用，请使用其他来源或明确说明证据缺口。"}, True
+        except Exception as exc:
+            from research_agent.agent.runtime import AgentFailure
+
+            message = str(exc) if isinstance(exc, AgentFailure) else "工具暂时不可用，请使用其他来源或明确说明证据缺口。"
+            payload, error = {"error": message}, True
         await self.queue.put(
             {
                 "type": "step_end",
@@ -141,17 +149,25 @@ class RunTools:
                 for key in ("relevance", "reason", "matched_criteria", "unmet_criteria")
             }
             return {"source_id": source["source_id"], **source["assessment"]}
+        if name == "delegate_task":
+            return await self.run_delegation(args)
         if name == "search_web":
-            return self.remember(await self.provider.search(args["query"], args.get("count", 5)))
+            return self._notice_if_documents_unread(
+                self.remember(await self.provider.search(args["query"], args.get("count", 5)))
+            )
         if name == "search_arxiv":
             # arXiv asks clients to space requests by at least three seconds.
             async with self._arxiv_lock:
                 now = asyncio.get_running_loop().time()
                 await asyncio.sleep(max(0, 3 - (now - self._arxiv_last)))
                 self._arxiv_last = asyncio.get_running_loop().time()
-                return self.remember(await self.provider.arxiv(args["query"], args.get("count", 5)))
+                return self._notice_if_documents_unread(
+                    self.remember(await self.provider.arxiv(args["query"], args.get("count", 5)))
+                )
         if name == "search_tavily":
-            return self.remember(await self.provider.tavily(args["query"], args.get("count", 5)))
+            return self._notice_if_documents_unread(
+                self.remember(await self.provider.tavily(args["query"], args.get("count", 5)))
+            )
         if name == "fetch_page":
             value = await self.provider.fetch(args["url"])
             offset = max(0, args.get("offset", 0))
@@ -177,6 +193,7 @@ class RunTools:
             )
             if document is None:
                 raise ValueError("文档不在本轮授权附件中。")
+            self.document_reads += 1
             text = document["text"]
             offset = max(0, args.get("offset", 0))
             if args.get("find"):
@@ -184,7 +201,7 @@ class RunTools:
                 if found == -1:
                     return {"found": False, "total_characters": len(text)}
                 offset = max(0, found - 1000)
-            excerpt = text[offset : offset + 18000]
+            excerpt = text[offset : offset + self.request.settings.read_window_chars]
             self.remember(
                 [
                     {
@@ -201,7 +218,7 @@ class RunTools:
                 "text": excerpt,
                 "offset": offset,
                 "total_characters": len(text),
-                "has_more": offset + 18000 < len(text),
+                "has_more": offset + self.request.settings.read_window_chars < len(text),
             }
         if name == "read_skill":
             skill = next((s for s in self.request.skills if s["name"] == args["name"]), None)
@@ -211,19 +228,30 @@ class RunTools:
 
             return read_skill_resource(skill, args.get("path", "SKILL.md"), args.get("offset", 0))
         if name == "create_diagram":
-            if self.request.settings.drawio_mcp_entry:
-                from research_agent.drawio import create_drawio
-
-                content = await create_drawio(self.request.settings, args)
-                filename = PurePath(args.get("name", "model-diagram.svg")).stem + ".drawio"
-                return await self.artifact(filename, "application/vnd.jgraph.mxfile", content)
-            content = render_diagram(
-                args["title"], args["nodes"], args.get("edges", []), args.get("description", "")
-            )
+            # The SVG artifact is always delivered; the editable draw.io file is an
+            # optional enhancement and its failure must not block the diagram.
+            try:
+                content = render_diagram(
+                    args["title"], args["nodes"], args.get("edges", []), args.get("description", "")
+                )
+            except (ValueError, TypeError) as exc:
+                raise ValueError(str(exc)) from None
             name = args.get("name", "model-diagram.svg")
             if not name.endswith(".svg") or len(name) > 100 or "/" in name or "\\" in name:
                 raise ValueError("图文件名必须是不含路径的 .svg 名称。")
-            return await self.artifact(name, "image/svg+xml", content)
+            result = {"svg": await self.artifact(name, "image/svg+xml", content)}
+            if self.request.settings.drawio_mcp_entry:
+                try:
+                    from research_agent.drawio import create_drawio
+
+                    drawio = await create_drawio(self.request.settings, args)
+                    filename = PurePath(name).stem + ".drawio"
+                    result["drawio"] = await self.artifact(
+                        filename, "application/vnd.jgraph.mxfile", drawio
+                    )
+                except Exception as exc:
+                    result["drawio_note"] = f"draw.io MCP 不可用（{type(exc).__name__}），已交付 SVG 版本。"
+            return result
         if name == "create_file":
             filename, content = args["name"], args["content"]
             if (
@@ -238,6 +266,80 @@ class RunTools:
                 raise ValueError("只能生成有安全文件名的文本附件，内容不能超过 100000 字符。")
             return await self.artifact(filename, "text/plain", content)
         raise ValueError("未知工具。")
+
+    def _notice_if_documents_unread(self, payload):
+        """Once per run, remind the agent that attached documents may already answer
+        the question before it spends search budget."""
+        if (
+            self.request.documents
+            and self.document_reads == 0
+            and not self._search_notice_sent
+        ):
+            self._search_notice_sent = True
+            return {
+                "notice": (
+                    "本轮已附带文档且尚未读取正文。若问题可由附件回答，请先用 "
+                    "read_document 阅读附件（list_documents 查看编号），不要重复联网搜索；"
+                    "只有确实需要外部信息（如发表状态、与其他工作比较）时才继续搜索。"
+                ),
+                "results": payload,
+            }
+        return payload
+
+    async def run_delegation(self, args: dict) -> dict:
+        from research_agent.agent import prompts
+        from research_agent.agent.runtime import call_role
+
+        task_type = args.get("task_type")
+        task = str(args.get("task", "")).strip()
+        mapping = {
+            "investigate": (prompts.INVESTIGATOR, 8, {"delegate_task", "ask_user"}, False),
+            "review": (prompts.REVIEWER, 2, None, False),
+            "deep_analysis": (prompts.DEEP_ANALYSIS, 2, None, False),
+            "synthesize": (
+                prompts.SYNTHESIZER,
+                3,
+                {
+                    "delegate_task",
+                    "ask_user",
+                    "assess_source",
+                    "search_web",
+                    "search_arxiv",
+                    "search_tavily",
+                    "fetch_page",
+                    "search_knowledge",
+                    "list_documents",
+                    "read_document",
+                    "read_skill",
+                },
+                True,
+            ),
+        }
+        if task_type not in mapping:
+            raise ValueError("task_type 必须是 investigate、review、deep_analysis 或 synthesize。")
+        if not 1 <= len(task) <= 4000:
+            raise ValueError("委派任务描述需为 1–4000 字符，请写明目标、范围与要求。")
+        if self.delegations >= self.request.settings.agent_delegation_limit:
+            raise ValueError("本轮委派次数已达上限，请自行完成剩余工作。")
+        self.delegations += 1
+        role_prompt, max_turns, deny, allow_artifacts = mapping[task_type]
+        content = (
+            "被委派的子任务：\n"
+            + task
+            + "\n\n当前已取得的证据（来源账本节选，供参考；可在需要时重新调用工具核实）：\n"
+            + self.ledger(800)
+        )
+        tools = None if deny is None else self
+        output = await call_role(
+            self.request,
+            role_prompt,
+            content,
+            max_turns,
+            tools,
+            allow_artifacts=allow_artifacts,
+            deny=deny or frozenset(),
+        )
+        return {"task_type": task_type, "output": output[:16000]}
 
     async def artifact(self, name: str, media_type: str, content: str) -> dict:
         if len(self.artifacts) >= 12:
@@ -319,7 +421,7 @@ class RunTools:
             ("list_documents", "列出本轮用户附件及字符长度。", {}),
             (
                 "read_document",
-                "读取本轮附件中的文本与页码标记。offset续读或find定位关键词。",
+                "读取本轮附件正文。offset续读或find定位关键词；长文档必须按offset继续读取，直到has_more=false才算读全，表格与数字必须读到整张表结束。",
                 {
                     "type": "object",
                     "properties": {
@@ -328,6 +430,21 @@ class RunTools:
                         "find": {"type": "string"},
                     },
                     "required": ["document_id"],
+                },
+            ),
+            (
+                "delegate_task",
+                "把明确子任务交给专职子智能体并返回结果：investigate=文献搜寻与证据检索智能体；review=独立复核智能体；deep_analysis=研读论文与方法论述智能体；synthesize=整理资料智能体。",
+                {
+                    "type": "object",
+                    "properties": {
+                        "task_type": {
+                            "type": "string",
+                            "enum": ["investigate", "review", "deep_analysis", "synthesize"],
+                        },
+                        "task": {"type": "string"},
+                    },
+                    "required": ["task_type", "task"],
                 },
             ),
             (
@@ -351,7 +468,7 @@ class RunTools:
                 [
                     (
                         "create_diagram",
-                        "通过配置的 draw.io MCP 创建可编辑图；未配置时生成SVG。stage为阶段列，lane为分支行；边标注数据，训练反馈用dashed。",
+                        "生成模型架构图：始终交付SVG附件；配置了draw.io MCP时额外交付可编辑.drawio。stage为阶段列，lane为分支行；边标注数据，训练反馈用dashed。禁止在回答正文粘贴SVG源码。",
                         DIAGRAM_SCHEMA,
                     ),
                     (
@@ -404,6 +521,8 @@ class RunTools:
             "find": "在文档中定位的关键词；省略则按offset读取。",
             "name": "技能目录中的名称；创建附件时为带后缀的文件名。",
             "path": "技能目录列出的相对路径，默认SKILL.md。",
+            "task_type": "要委派的子智能体类型：investigate、review、deep_analysis 或 synthesize。",
+            "task": "委派给子智能体的完整任务描述，写明目标、范围与要求。",
             "content": "要保存的完整UTF-8文本；不会执行其中代码。",
             "title": "图的标题。",
             "description": "图的用途、关键路径及证据说明。",

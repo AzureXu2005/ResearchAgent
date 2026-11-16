@@ -1,7 +1,11 @@
-"""Explicit multi-agent workflow over OpenAI Agents SDK, backed by DeepSeek.
+"""Supervisor-driven agent runtime over the OpenAI Agents SDK, backed by DeepSeek.
 
-Each role has a separate SDK session. Only evidence, task state and scoped user
-context cross role boundaries. The independent reviewer always runs before delivery.
+There is no hardcoded stage pipeline. One supervisor agent decides its own steps
+from task-type guidance in its instructions, collects evidence directly with the
+scoped tools, and may delegate bounded sub-tasks (investigate / review /
+deep_analysis / synthesize) through the delegate_task tool. The supervisor sees its
+remaining turn and search budget on every model call and must self-review numbers
+and claims against the evidence before delivering the final answer.
 """
 
 import asyncio
@@ -27,6 +31,7 @@ from agents.tracing.provider import DefaultTraceProvider
 from openai import AsyncOpenAI
 
 from research_agent.agent import prompts
+from research_agent.agent.context_store import NOTE_TYPES, append_notes, load_relevant_notes
 from research_agent.agent.preparation import ensure_diagram, prepare_skills
 from research_agent.agent.tools import RunTools
 from research_agent.config import Settings
@@ -37,6 +42,9 @@ logger = logging.getLogger(__name__)
 trace_provider = DefaultTraceProvider()
 trace_provider.set_disabled(True)
 set_trace_provider(trace_provider)
+
+# Roles allowed to use DeepSeek's thinking mode: they run without tools.
+THINKING_ROLES = {prompts.DIAGRAM, prompts.DEEP_ANALYSIS, prompts.SYNTHESIZER, prompts.REVIEWER}
 
 
 @dataclass
@@ -72,6 +80,7 @@ async def call_role(
     max_turns: int,
     tools: RunTools | None = None,
     allow_artifacts: bool = False,
+    deny: frozenset[str] = frozenset(),
 ) -> str:
     from time import monotonic
     from uuid import uuid4
@@ -113,7 +122,9 @@ async def call_role(
         content = content[: budget - 2000]
     content += "\n用户本轮原始问题（回答目标）：\n" + request.prompt
     try:
-        answer = await _query_role(request, role_prompt, content, max_turns, tools, allow_artifacts)
+        answer = await _query_role(
+            request, role_prompt, content, max_turns, tools, allow_artifacts, deny
+        )
     except BaseException:
         if queue:
             await queue.put(
@@ -146,6 +157,7 @@ async def _query_role(
     max_turns: int,
     tools: RunTools | None = None,
     allow_artifacts: bool = False,
+    deny: frozenset[str] = frozenset(),
 ) -> str:
     # Re-anchor even direct calls used by compaction and budget finalization.
     content += "\n用户本轮问题：\n" + request.prompt
@@ -158,16 +170,35 @@ async def _query_role(
         http_client=httpx.AsyncClient(trust_env=False, timeout=60),
     ) as client:
         functions = tools.functions(allow_artifacts) if tools else []
-        if role_prompt == prompts.PLANNER:
-            # Planning may clarify scope, but research belongs to the investigator.
-            functions = [
-                f for f in functions if f.name in {"ask_user", "list_documents", "read_skill"}
-            ]
+        if deny:
+            functions = [f for f in functions if f.name not in deny]
         if role_prompt == prompts.GENERAL:
             functions = [f for f in functions if f.name in {"search_web", "fetch_page"}]
+        base_instructions = prompts.TRUST + "\n" + role_prompt
+        if role_prompt == prompts.SUPERVISOR:
+            # Self-introduction so the supervisor knows its own capabilities.
+            base_instructions = prompts.TRUST + "\n" + prompts.SYSTEM + "\n" + role_prompt
+
+        def build_instructions(context, agent):
+            """Append the live budget so the agent can plan its remaining work."""
+            text = base_instructions
+            if tools and role_prompt in {prompts.SUPERVISOR, prompts.GENERAL}:
+                used = int(getattr(context.usage, "requests", 0) or 0)
+                remaining = max(0, max_turns - used)
+                searches_left = max(
+                    0, request.settings.agent_search_call_limit - tools.search_calls
+                )
+                tool_left = max(0, request.settings.agent_tool_call_limit - tools.calls)
+                text += (
+                    f"\n[本轮预算] 剩余模型轮次：{remaining}；剩余搜索次数：{searches_left}；"
+                    f"剩余工具调用次数：{tool_left}。据此规划：预算充足时先读关键证据再扩展；"
+                    "剩余轮次不超过2时立即输出最终答案并标注未核实项；不要为了用完预算而搜索。"
+                )
+            return text
+
         agent = Agent(
             name=role_name(role_prompt),
-            instructions=prompts.TRUST + "\n" + role_prompt,
+            instructions=build_instructions,
             model=OpenAIChatCompletionsModel(
                 model=request.settings.deepseek_model,
                 openai_client=client,
@@ -177,7 +208,7 @@ async def _query_role(
                 extra_body={
                     "thinking": {
                         "type": "enabled"
-                        if not functions and role_prompt in {prompts.DIAGRAM, prompts.DEEP_ANALYSIS, prompts.PLANNER, prompts.SYNTHESIZER}
+                        if not functions and role_prompt in THINKING_ROLES
                         else "disabled"
                     }
                 },
@@ -212,7 +243,7 @@ async def _query_role(
                 for item in exc.run_data.new_items
                 if item.type in {"tool_call_item", "tool_call_output_item", "message_output_item"}
             ]
-            if role_prompt == prompts.INVESTIGATOR:
+            if role_prompt == prompts.SUPERVISOR:
                 request.stop_research = True
             # No tools, recursion or compaction in the final call. Keep each result bounded.
             evidence = "\n".join(json.dumps(item, ensure_ascii=False)[:2000] for item in completed)
@@ -237,11 +268,12 @@ async def _query_role(
 
 def role_name(prompt: str) -> str:
     for key, label in [
-        ("PLANNER", "规划"),
+        ("SUPERVISOR", "研究主管"),
         ("INVESTIGATOR", "调查"),
         ("SYNTHESIZER", "综合"),
         ("REVIEWER", "复核"),
         ("COMPACTOR", "上下文整理"),
+        ("CONTEXT_NOTE", "上下文笔记"),
         ("MEMORY", "长期记忆"),
         ("SKILL_ROUTER", "技能选择"),
         ("DIAGRAM", "图形结构设计"),
@@ -283,6 +315,12 @@ async def context_for(request: AgentRequest, queue: asyncio.Queue) -> str:
             if len(summary) > budget // 3:
                 raise AgentFailure("上下文摘要超过预算，请新建会话继续；原始历史仍保留。")
         await queue.put({"type": "context", "summary": summary, "compressed_messages": len(older)})
+    # Durable per-conversation notes, loaded only when relevant to the current question.
+    notes, note_hint = await load_relevant_notes(request, budget // 3)
+    if notes:
+        await queue.put(
+            {"type": "status", "stage": "context", "message": f"加载历史上下文笔记 {note_hint}"}
+        )
     user_data = {
         "conversation_summary": summary,
         "recent_history": history,
@@ -293,6 +331,14 @@ async def context_for(request: AgentRequest, queue: asyncio.Queue) -> str:
         "attached_documents": [
             {"id": d["id"], "name": d["name"], "characters": len(d["text"])}
             for d in request.documents
+        ],
+        "context_notes": [
+            {
+                "content": n["content"],
+                "type": n.get("type", "fact"),
+                "evidence": str(n.get("evidence", ""))[:150],
+            }
+            for n in notes
         ],
     }
     return (
@@ -322,59 +368,35 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
         await queue.put({"type": "delta", "text": answer})
         await queue.put({"type": "done"})
         return
+    if needs_diagram:
+        context += (
+            "\n本轮任务要求：用户要求绘制模型架构图。请先完整读取论文中与模型结构相关的章节"
+            "（模块组成、输入输出、数据流与训练反馈），再用 create_diagram 生成 SVG 附件；"
+            "正文只写附件名与要点，禁止粘贴 SVG 或 JSON 源码。"
+        )
     await queue.put(
-        {"type": "status", "stage": "planning", "message": "规划 agent 正在拆解问题并规划中"}
+        {
+            "type": "status",
+            "stage": "supervising",
+            "message": "研究主管正在自主规划、收集证据并复核中",
+        }
     )
-    plan = await call_role(request, prompts.PLANNER, context, 4, tools)
-    await queue.put(
-        {"type": "status", "stage": "research", "message": "调查 agent 正在交叉检索和阅读原文"}
-    )
-    investigation = await call_role(
+    answer = await call_role(
         request,
-        prompts.INVESTIGATOR,
-        context + "\n执行计划：\n" + plan,
-        min(15, max(4, request.settings.agent_max_turns - 8)),
+        prompts.SUPERVISOR,
+        context,
+        max(4, request.settings.agent_max_turns),
         tools,
+        allow_artifacts=True,
     )
-    evidence_context = context + "\n计划：\n" + plan + "\n调查证据：\n" + investigation
-    request.checkpoint = investigation
-    if not request.stop_research and any(
-        word in request.prompt for word in ("推导", "创新", "证明", "derive")
-    ):
-        analysis = await call_role(request, prompts.DEEP_ANALYSIS, evidence_context, 2)
-        evidence_context += "\n证据分析结论：\n" + analysis
-    await queue.put(
-        {"type": "status", "stage": "analysis", "message": "分析 agent 正在组织结论、推导与附件"}
-    )
-    draft = await call_role(request, prompts.SYNTHESIZER, evidence_context, 3, tools, True)
-    request.checkpoint = draft
+    request.checkpoint = answer
     if needs_diagram:
         try:
-            await ensure_diagram(request, tools, evidence_context + "\n草稿：\n" + draft, call_role)
+            await ensure_diagram(request, tools, context + "\n已完成回答：\n" + answer, call_role)
         except AgentFailure:
             warning = "本轮 SVG 生成未通过校验；文字研究继续完成，不能声称图已生成。"
             await queue.put({"type": "status", "stage": "artifact", "message": warning})
-            evidence_context += "\n附件状态：" + warning
-    await queue.put(
-        {"type": "status", "stage": "review", "message": "独立复核 agent 正在检查证据与结论"}
-    )
-    final = await call_role(
-        request,
-        prompts.REVIEWER,
-        evidence_context
-        + "\n来源账本：\n"
-        + tools.ledger()
-        + "\n已创建附件：\n"
-        + json.dumps(
-            [{k: a[k] for k in ("id", "name", "media_type")} for a in tools.artifacts],
-            ensure_ascii=False,
-        )
-        + "\n待复核草稿：\n"
-        + draft,
-        1,
-    )
-    # Final text is released only after the independent reviewer completes.
-    await queue.put({"type": "delta", "text": final})
+    await queue.put({"type": "delta", "text": answer})
     await queue.put({"type": "done"})
 
 
@@ -473,3 +495,48 @@ async def remember_after_reply(request):
                     "message": "本轮长期记忆未更新，研究回复已保留",
                 }
             )
+
+
+async def remember_context_after_reply(request, final_text: str) -> int:
+    """Extract durable conversation notes and persist them to disk for selective
+    loading on future turns. Failures never affect the delivered answer."""
+    request.event_queue = None
+    try:
+        async with asyncio.timeout(60):
+            raw = await call_role(
+                request,
+                prompts.CONTEXT_NOTE,
+                "用户本轮问题：\n"
+                + request.prompt
+                + "\n\n最终回答（证据必须逐字取自以上文本）：\n"
+                + final_text[-12000:],
+                2,
+            )
+        raw = (
+            raw.strip()
+            .removeprefix("```json")
+            .removeprefix("```")
+            .removesuffix("```")
+            .strip()
+        )
+        items = json.loads(raw).get("items", [])
+        if not isinstance(items, list):
+            return 0
+        pool = request.prompt + "\n" + final_text
+        validated = []
+        for item in items[:8]:
+            if not isinstance(item, dict):
+                continue
+            content = str(item.get("content", "")).strip()
+            evidence = str(item.get("evidence", "")).strip()
+            if not 1 <= len(content) <= 600:
+                continue
+            if item.get("type") not in NOTE_TYPES:
+                continue
+            if not 4 <= len(evidence) <= 600 or evidence not in pool:
+                continue
+            validated.append({"type": item["type"], "content": content, "evidence": evidence})
+        return append_notes(request.workspace, validated)
+    except Exception:
+        logger.info("Context notes update skipped")
+        return 0

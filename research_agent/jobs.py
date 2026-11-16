@@ -94,7 +94,6 @@ class JobManager:
                 run.status, run.error = status, error
                 db.commit()
 
-
     async def update_memory(self, request):
         from research_agent.agent.runtime import remember_after_reply
 
@@ -150,8 +149,10 @@ class JobManager:
             self.set_run(run_id, "cancelled", "任务已取消")
             self.emit(run_id, {"type": "status", "stage": "cancelled", "message": "任务已取消"})
         except TimeoutError:
-            self.set_run(run_id, "failed", "任务超时，请缩小问题范围后重试。")
-            self.emit(run_id, {"type": "error", "message": "任务超时，请缩小问题范围后重试。"})
+            self.set_run(run_id, "failed", "服务请求超时，已保存本轮可用结果与执行轨迹。")
+            self.emit(
+                run_id, {"type": "error", "message": "服务请求超时，已保存本轮可用结果与执行轨迹。"}
+            )
         except Exception:
             # Provider exception strings can contain credentials, prompts, or URLs.
             # Only log exception class; never return raw provider errors to the browser.
@@ -204,7 +205,15 @@ class JobManager:
                 elapsed += current - previous
             previous = current
             if elapsed >= request.settings.agent_timeout_seconds:
-                worker.cancel("active_timeout")
+                request.stop_research = True
+                if request.event_queue:
+                    await request.event_queue.put(
+                        {
+                            "type": "status",
+                            "stage": "finalizing",
+                            "message": "停止扩展检索，正在整理已有证据与结论",
+                        }
+                    )
                 return
 
     @asynccontextmanager

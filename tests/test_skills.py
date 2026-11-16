@@ -108,3 +108,17 @@ def test_yaml_cannot_instantiate_python_objects():
     source = b"---\nname: !!python/object:evil {}\ndescription: test\n---\nx"
     with pytest.raises(ValueError):
         parse_skill(source, "SKILL.md")
+
+
+def test_builtin_files_match_pinned_upstream_bytes():
+    import hashlib
+    import json
+    from pathlib import Path
+
+    import research_agent.skills as module
+
+    root = Path(module.__file__).parent / "builtin_skills"
+    manifest = json.loads((root / "upstream.json").read_text())
+    assert len(manifest["commit"]) == 40
+    for filename, digest in manifest["files"].items():
+        assert hashlib.sha256((root / filename).read_bytes()).hexdigest() == digest

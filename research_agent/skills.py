@@ -112,14 +112,16 @@ def builtin_skills() -> list[dict]:
         if not folder.is_dir():
             continue
         skill = parse_skill((folder / "SKILL.md").read_bytes(), "SKILL.md")
-        files = {
-            str(p.relative_to(folder)).replace("\\", "/"): {
-                "content": p.read_text(encoding="utf-8"),
-                "size": p.stat().st_size,
-            }
-            for p in folder.rglob("*.md")
-            if p.name != "SKILL.md"
-        }
+        files = {}
+        for resource in folder.rglob("*"):
+            if not resource.is_file() or resource.name == "SKILL.md":
+                continue
+            raw = resource.read_bytes()
+            try:
+                content = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                content = None
+            files[resource.relative_to(folder).as_posix()] = {"content": content, "size": len(raw)}
         skills.append(
             {
                 **skill,

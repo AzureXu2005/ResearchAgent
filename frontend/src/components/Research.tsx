@@ -33,6 +33,7 @@ export default function Research(props: Props) {
   const [prompt, setPrompt] = useState('');
   const [documentIds, setDocumentIds] = useState<string[]>([]);
   const [skillIds, setSkillIds] = useState<string[]>([]);
+  const [disabledBuiltins, setDisabledBuiltins] = useState<string[]>([]);
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
   const bottom = useRef<HTMLDivElement>(null);
@@ -63,7 +64,7 @@ export default function Research(props: Props) {
     setSending(true);
     try {
       const conversation = props.conversation || await props.onCreate();
-      const task = await post<Run>(`/conversations/${conversation.id}/runs`, { message: prompt.trim(), document_ids: documentIds, skill_ids: skillIds });
+      const task = await post<Run>(`/conversations/${conversation.id}/runs`, { message: prompt.trim(), document_ids: documentIds, skill_ids: skillIds, disabled_builtin_skill_ids: disabledBuiltins });
       setPrompt(''); setRun(task); setTraceRun('');
       await props.onRefresh(conversation.id);
     } catch (error) { props.onError(errorMessage(error)); }
@@ -116,7 +117,7 @@ export default function Research(props: Props) {
     <button className="context-toggle secondary" onClick={() => setContextOpen(!contextOpen)}>研究上下文与产物</button>
     <aside className={`context-panel ${contextOpen ? 'is-open' : ''}`}><button className="context-close icon-button" aria-label="关闭研究上下文" onClick={() => setContextOpen(false)}><X size={18} /></button><h2>研究上下文</h2><section><h3>本轮文档</h3><button className="upload-area" onClick={() => uploadInput.current?.click()} disabled={uploading}>{uploading ? <LoaderCircle className="spin" size={24} /> : <Upload size={24} strokeWidth={1.5} />}<span>{uploading ? '正在上传和解析…' : '上传 PDF、Markdown 或 TXT'}</span></button>
       {attachments.length > 0 && <div className="context-items">{attachments.map(item => <label key={item.id} title={item.error || item.name}><input type="checkbox" checked={documentIds.includes(item.id)} disabled={item.status === 'failed'} onChange={() => toggle(item.id, setDocumentIds)} /><span>{item.name}{item.status === 'failed' && <small>解析失败</small>}</span></label>)}</div>}
-    </section><section><h3>技能</h3><p className="muted automatic-skills">内置技能按任务自动启用</p><div className="builtin-skills">{props.skills.filter(item => item.builtin).map(item => <span key={item.id} title={item.description}>{item.name}</span>)}</div><h3>本轮自选 Skills</h3><button className="secondary skill-selector" onClick={() => setSkillsOpen(!skillsOpen)} aria-expanded={skillsOpen}><CodeXml size={17} /><span>{skillIds.length ? `已选择 ${skillIds.length} 个技能` : '选择适合本次任务的技能'}</span><ChevronDown size={15} /></button>
+    </section><section><h3>技能</h3><p className="muted automatic-skills">勾选的内置技能按任务自动启用；取消勾选可关闭</p><div className="builtin-skills">{props.skills.filter(item => item.builtin).map(item => <label key={item.id} title={item.description}><input type="checkbox" checked={!disabledBuiltins.includes(item.id)} onChange={() => toggle(item.id, setDisabledBuiltins)} />{item.name}</label>)}</div><h3>本轮自选 Skills</h3><button className="secondary skill-selector" onClick={() => setSkillsOpen(!skillsOpen)} aria-expanded={skillsOpen}><CodeXml size={17} /><span>{skillIds.length ? `已选择 ${skillIds.length} 个技能` : '选择适合本次任务的技能'}</span><ChevronDown size={15} /></button>
       {skillsOpen && <div className="context-items skill-options">{props.skills.some(item => !item.builtin) ? props.skills.filter(item => !item.builtin).map(item => <label key={item.id}><input type="checkbox" checked={skillIds.includes(item.id)} onChange={() => toggle(item.id, setSkillIds)} /><span>{item.name}<small>{item.description}</small></span></label>) : <p className="muted">暂无技能。请前往「我的 Skills」上传 SKILL.md。</p>}</div>}
     </section><ArtifactList artifacts={run ? [...(props.conversation?.artifacts || []), ...progress.artifacts.filter(item => !props.conversation?.artifacts?.some(saved => saved.id === item.id))] : props.conversation?.artifacts || []} /><div className="context-note"><Info size={17} /><span>文档仅在你选择的范围内使用。</span></div></aside>
     <input ref={uploadInput} type="file" multiple accept=".pdf,.md,.txt,.markdown" hidden onChange={event => void upload(event.target.files)} />

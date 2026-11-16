@@ -64,7 +64,7 @@ async def test_retry_is_bounded_and_secrets_not_disclosed(monkeypatch):
     )
     with pytest.raises(ProviderError) as error:
         await provider.search("valid")
-    assert count == 3
+    assert count == 2
     assert "test-secret" not in str(error.value)
 
 

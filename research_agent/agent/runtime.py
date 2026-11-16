@@ -56,6 +56,8 @@ class AgentRequest:
     remember: Callable[[list[dict]], Awaitable[int]] | None = None
     waiting: bool = False
     general_task: bool = False
+    stop_research: bool = False
+    checkpoint: str = ""
     event_queue: asyncio.Queue | None = field(default=None, repr=False)
 
 
@@ -98,19 +100,18 @@ async def call_role(
                     "message": "正在压缩跨 agent 证据上下文，保留来源与待验证项",
                 }
             )
-        summary = ""
-        for offset in range(0, len(content), budget // 2):
-            summary = await _query_role(
-                request,
-                prompts.COMPACTOR,
-                f"已有摘要：\n{summary}\n待合并片段：\n{content[offset : offset + budget // 2]}",
-                2,
-            )
-            if len(summary) > budget // 3:
-                raise AgentFailure("证据摘要超过上下文预算，请缩小本轮任务范围。")
-        content = f"已压缩的任务上下文与证据：\n{summary}\n用户本轮原始要求：\n{request.prompt}"
-        if len(content) > budget:
-            raise AgentFailure("本轮问题超过上下文预算，请分成多个问题提交。")
+        # One bounded compaction call; never recursively summarize a growing tool log.
+        selected = (
+            content[: budget // 3]
+            + "\n[中间参考内容省略；完整记录保留在轨迹]\n"
+            + content[-budget // 2 :]
+        )
+        try:
+            content = await _query_role(request, prompts.COMPACTOR, selected, 2)
+        except Exception:
+            content = selected
+        content = content[: budget - 2000]
+    content += "\n用户本轮原始问题（回答目标）：\n" + request.prompt
     try:
         answer = await _query_role(request, role_prompt, content, max_turns, tools, allow_artifacts)
     except BaseException:
@@ -146,13 +147,15 @@ async def _query_role(
     tools: RunTools | None = None,
     allow_artifacts: bool = False,
 ) -> str:
+    # Re-anchor even direct calls used by compaction and budget finalization.
+    content += "\n用户本轮问题：\n" + request.prompt
     # The client and model belong to this call; no global keys or shared sessions.
     async with AsyncOpenAI(
         api_key=request.settings.deepseek_api_key,
         base_url=request.settings.deepseek_base_url,
         max_retries=2,
-        timeout=120,
-        http_client=httpx.AsyncClient(trust_env=False, timeout=120),
+        timeout=60,
+        http_client=httpx.AsyncClient(trust_env=False, timeout=60),
     ) as client:
         functions = tools.functions(allow_artifacts) if tools else []
         if role_prompt == prompts.PLANNER:
@@ -161,18 +164,23 @@ async def _query_role(
                 f for f in functions if f.name in {"ask_user", "list_documents", "read_skill"}
             ]
         if role_prompt == prompts.GENERAL:
-            functions = [f for f in functions if f.name in {"search_web", "fetch_page", "ask_user"}]
+            functions = [f for f in functions if f.name in {"search_web", "fetch_page"}]
         agent = Agent(
             name=role_name(role_prompt),
-            instructions=role_prompt,
+            instructions=prompts.TRUST + "\n" + role_prompt,
             model=OpenAIChatCompletionsModel(
                 model=request.settings.deepseek_model,
                 openai_client=client,
             ),
             model_settings=ModelSettings(
                 parallel_tool_calls=False,
-                extra_body={"thinking": {"type": "enabled" if not functions and role_prompt in
-                    {prompts.REVIEWER, prompts.COMPACTOR, prompts.DIAGRAM, prompts.DEEP_ANALYSIS} else "disabled"}},
+                extra_body={
+                    "thinking": {
+                        "type": "enabled"
+                        if not functions and role_prompt in {prompts.DIAGRAM, prompts.DEEP_ANALYSIS, prompts.PLANNER, prompts.SYNTHESIZER}
+                        else "disabled"
+                    }
+                },
             ),
             tools=functions,
         )
@@ -204,16 +212,23 @@ async def _query_role(
                 for item in exc.run_data.new_items
                 if item.type in {"tool_call_item", "tool_call_output_item", "message_output_item"}
             ]
-            return await call_role(
-                request,
-                role_prompt,
-                content
-                + "\n本阶段已完成的调用与产出（参考数据）：\n"
-                + json.dumps(completed, ensure_ascii=False)
-                + "\n本阶段工具预算已耗尽。不得再检索；根据已有证据完成本阶段输出，"
-                "明确标注未核实事项和覆盖缺口，不把未完成的检查写成已完成。",
-                2,
+            if role_prompt == prompts.INVESTIGATOR:
+                request.stop_research = True
+            # No tools, recursion or compaction in the final call. Keep each result bounded.
+            evidence = "\n".join(json.dumps(item, ensure_ascii=False)[:2000] for item in completed)
+            final_input = (
+                "用户本轮原始问题：\n"
+                + request.prompt
+                + "\n本阶段参考资料：\n"
+                + content[-6000:]
+                + "\n已完成的调用与产出：\n"
+                + evidence[-18000:]
+                + "\n减少调用工具次数，尽快依据现有证据输出本阶段结果，明确未核实项。"
             )
+            try:
+                return await _query_role(request, role_prompt, final_input, 1)
+            except Exception:
+                return request.checkpoint or evidence_fallback(request, tools)
     text = result.final_output
     if not isinstance(text, str) or not text.strip():
         raise AgentFailure("模型没有返回完整结果，请稍后重试。")
@@ -296,13 +311,19 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
     context = await context_for(request, queue)
     context, needs_diagram = await prepare_skills(request, tools, context, call_role)
     if request.general_task:
-        await queue.put({"type": "status", "stage": "general", "message": "使用日常问答流程；时效性问题按需联网"})
+        await queue.put(
+            {
+                "type": "status",
+                "stage": "general",
+                "message": "使用日常问答流程；自动判断是否需要根据问题进行联网搜索",
+            }
+        )
         answer = await call_role(request, prompts.GENERAL, context, 6, tools)
         await queue.put({"type": "delta", "text": answer})
         await queue.put({"type": "done"})
         return
     await queue.put(
-        {"type": "status", "stage": "planning", "message": "规划 agent 正在拆解问题与检索路径"}
+        {"type": "status", "stage": "planning", "message": "规划 agent 正在拆解问题并规划中"}
     )
     plan = await call_role(request, prompts.PLANNER, context, 4, tools)
     await queue.put(
@@ -312,16 +333,21 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
         request,
         prompts.INVESTIGATOR,
         context + "\n执行计划：\n" + plan,
-        max(4, request.settings.agent_max_turns - 8),
+        min(15, max(4, request.settings.agent_max_turns - 8)),
         tools,
     )
     evidence_context = context + "\n计划：\n" + plan + "\n调查证据：\n" + investigation
-    analysis = await call_role(request, prompts.DEEP_ANALYSIS, evidence_context, 2)
-    evidence_context += "\n证据分析结论：\n" + analysis
+    request.checkpoint = investigation
+    if not request.stop_research and any(
+        word in request.prompt for word in ("推导", "创新", "证明", "derive")
+    ):
+        analysis = await call_role(request, prompts.DEEP_ANALYSIS, evidence_context, 2)
+        evidence_context += "\n证据分析结论：\n" + analysis
     await queue.put(
         {"type": "status", "stage": "analysis", "message": "分析 agent 正在组织结论、推导与附件"}
     )
     draft = await call_role(request, prompts.SYNTHESIZER, evidence_context, 3, tools, True)
+    request.checkpoint = draft
     if needs_diagram:
         try:
             await ensure_diagram(request, tools, evidence_context + "\n草稿：\n" + draft, call_role)
@@ -345,13 +371,28 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
         )
         + "\n待复核草稿：\n"
         + draft,
-        3,
-        tools,
-        True,
+        1,
     )
     # Final text is released only after the independent reviewer completes.
     await queue.put({"type": "delta", "text": final})
     await queue.put({"type": "done"})
+
+
+def evidence_fallback(request, tools):
+    rows = ["本轮问题：" + request.prompt, "以下是已取得的相关资料，尚未完成综合核实："]
+    for source in list(tools.sources.values())[:8]:
+        if source.get("assessment", {}).get("relevance") == "excluded":
+            continue
+        title = source.get("title") or source.get("name") or "来源"
+        url = source.get("url", "")
+        rows.append(
+            f"- [{title}]({url})：{str(source.get('text', ''))[:600]}"
+            if url
+            else f"- {title}：{str(source.get('text', ''))[:600]}"
+        )
+    if len(rows) == 2:
+        rows.append("当前没有取得可核实的来源，不能给出确定结论。")
+    return "\n\n".join(rows)
 
 
 async def run_agent(request: AgentRequest) -> AsyncIterator[dict]:
@@ -360,26 +401,27 @@ async def run_agent(request: AgentRequest) -> AsyncIterator[dict]:
     async def run():
         try:
             await _workflow(request, queue)
-        except TimeoutError:
-            await queue.put(
-                {
-                    "type": "error",
-                    "message": "本轮研究超时，已停止运行。请缩小范围或提高 AGENT_TIMEOUT_SECONDS。",
-                }
-            )
-        except AgentFailure as exc:
-            await queue.put({"type": "error", "message": str(exc)})
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            # Do not expose CLI stderr, keys, prompts or raw provider responses.
             logger.warning("Agent failure: %s", type(exc).__name__)
-            await queue.put(
-                {
-                    "type": "error",
-                    "message": "Agent 服务未完成本轮任务。请检查 DeepSeek 配置与 SDK 运行环境后重试。",
-                }
-            )
+            if request.checkpoint:
+                await queue.put(
+                    {
+                        "type": "delta",
+                        "text": request.checkpoint
+                        + "\n\n后续处理未完成，以上为已取得的阶段结果；未完成的核实不视为已完成。",
+                    }
+                )
+                await queue.put({"type": "done"})
+            else:
+                message = (
+                    str(exc)
+                    if isinstance(exc, AgentFailure)
+                    else "本轮模型服务暂时不可用，尚无足够证据回答。已保留执行轨迹。"
+                )
+                await queue.put({"type": "delta", "text": message})
+                await queue.put({"type": "error", "message": message})
         finally:
             await queue.put(None)
 

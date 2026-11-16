@@ -64,7 +64,7 @@ npm run dev
 | `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` | 嵌入服务密钥和模型 |
 | `EMBEDDING_DIMENSIONS` | 必须与模型实际输出及 Qdrant 集合维度一致 |
 | `EMBEDDING_BATCH_SIZE` | 每批嵌入条数，默认 10；兼容常见服务的批量限制 |
-| `AGENT_TIMEOUT_SECONDS` | 活跃执行预算，默认 600 秒；等待用户回答不占用预算 |
+| `AGENT_TIMEOUT_SECONDS` | 检索软预算，默认 600 秒；达到后停止新检索并收尾，等待用户回答不占预算 |
 | `CLARIFICATION_TIMEOUT_SECONDS` | 等待用户补充的最长时间，默认一天 |
 
 缺少模型配置时，注册、文档解析和资源管理仍可使用；不会生成假的研究回答。
@@ -177,3 +177,12 @@ npm run build
 [Search](https://api-docs.deepseek.com/api/search/)、[Fetch](https://api-docs.deepseek.com/api/fetch/)、
 [Qdrant 多租户](https://qdrant.tech/documentation/guides/multiple-partitions/)、
 [阿里云嵌入接口](https://help.aliyun.com/en/model-studio/embedding-interfaces-compatible-with-openai)。
+
+
+### 2026-11-15：任务范围与收尾
+
+- 每个角色仅接收必要指令；本轮原始问题在每次角色调用和压缩后重新附上。单篇精读不强制进行多来源综述。
+- 调查最多10个模型轮次，网络搜索最多6次，默认每次5条候选（工具参数 `count` 可选1–10）。证据足够或连续两次无新增时应提前结束；重复调用复用缓存。
+- `AGENT_TIMEOUT_SECONDS` 现在是停止扩展检索的软预算，不取消整轮任务；单次模型HTTP超时60秒、不自动重试；检索单次20秒、最多重试1次。总耗时仍受服务响应、附件阅读和用户交互影响。
+- 轮次耗尽仅做一次无工具收尾，不再递归压缩全部调用记录；后续失败会交付已有草稿或明确标注的阶段结果。复核不再发起搜索。
+- 两个内置技能使用上游原版，固定版本及校验值见 `research_agent/builtin_skills/upstream.json`。右栏取消勾选可禁止本轮自动启用；API字段为 `disabled_builtin_skill_ids`。

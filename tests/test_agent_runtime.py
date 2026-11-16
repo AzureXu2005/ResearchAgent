@@ -38,7 +38,13 @@ async def test_all_four_agents_execute_and_only_reviewed_answer_is_released(
         request, role_prompt, content, max_turns, tools=None, allow_artifacts=False
     ):
         calls.append(role_prompt)
-        return ["plan", "evidence", "analysis", "draft", "verified answer"][len(calls) - 1]
+        return [
+            '{"mode":"research","skills":[],"diagram":false}',
+            "plan",
+            "evidence",
+            "draft",
+            "verified answer",
+        ][len(calls) - 1]
 
     monkeypatch.setattr("research_agent.agent.runtime.call_role", fake_role)
     events = [event async for event in run_agent(request_data)]
@@ -46,6 +52,7 @@ async def test_all_four_agents_execute_and_only_reviewed_answer_is_released(
     assert [event["text"] for event in events if event["type"] == "delta"] == ["verified answer"]
     assert events[-1] == {"type": "done"}
     assert [event["stage"] for event in events if event["type"] == "status"] == [
+        "routing",
         "planning",
         "research",
         "analysis",
@@ -56,8 +63,8 @@ async def test_all_four_agents_execute_and_only_reviewed_answer_is_released(
 async def test_missing_key_is_explicit_error(request_data):
     request_data.settings.deepseek_api_key = ""
     events = [event async for event in run_agent(request_data)]
-    assert events[0]["type"] == "error"
-    assert "DEEPSEEK_API_KEY" in events[0]["message"]
+    assert events[-1]["type"] == "error"
+    assert "DEEPSEEK_API_KEY" in events[-1]["message"]
     assert not any(event["type"] == "done" for event in events)
 
 
@@ -135,7 +142,7 @@ async def test_generator_close_cancels_model_work(request_data, monkeypatch):
 
     monkeypatch.setattr("research_agent.agent.runtime.call_role", fake_role)
     stream = run_agent(request_data)
-    assert (await anext(stream))["stage"] == "planning"
+    assert (await anext(stream))["stage"] == "routing"
     await stream.aclose()
     assert cancelled.is_set()
 
@@ -173,7 +180,7 @@ async def test_role_handoff_is_budgeted_with_original_question_preserved(request
 
     monkeypatch.setattr("research_agent.agent.runtime._query_role", fake_query)
     await call_role(request_data, "review role", "evidence " * 10000, 3)
-    assert len(seen) > 2
+    assert len(seen) == 2
     assert all(len(content) <= 12000 for content in seen)
     assert request_data.prompt in seen[-1]
     assert "https://arxiv.org/abs/123" in seen[-1]
@@ -299,7 +306,7 @@ async def test_skill_routing_loads_only_selected_resources(request_data):
                 "skills": [
                     {
                         "name": "scientific-critical-thinking",
-                        "paths": ["references/explanation.md", "../not-allowed"],
+                        "paths": ["references/experimental_design.md", "../not-allowed"],
                     }
                 ],
                 "diagram": True,
@@ -307,14 +314,14 @@ async def test_skill_routing_loads_only_selected_resources(request_data):
         )
 
     context, needs = await prepare_skills(request_data, tools, "user task", route)
-    assert needs and "具体讲解" in context
+    assert needs and "experimental_design.md" in context
     assert "检索与筛选" not in context
     events = []
     while not queue.empty():
         events.append(await queue.get())
     calls = [e for e in events if e["type"] == "step_start"]
     assert len(calls) == 2
-    assert calls[1]["input"]["path"] == "references/explanation.md"
+    assert calls[1]["input"]["path"] == "references/experimental_design.md"
 
 
 async def test_requested_diagram_is_materialized_and_invalid_spec_repaired(request_data):
@@ -368,3 +375,80 @@ async def test_diagram_failure_keeps_research_reply(request_data, monkeypatch):
         events.append(await queue.get())
     assert any(e.get("text", "").startswith("研究答案") for e in events)
     assert events[-1]["type"] == "done"
+
+
+async def test_reviewer_failure_delivers_saved_draft(request_data, monkeypatch):
+    from research_agent.agent import prompts, runtime
+
+    async def role(request, prompt, *args):
+        if prompt == prompts.SKILL_ROUTER:
+            return '{"mode":"research","skills":[]}'
+        if prompt == prompts.REVIEWER:
+            raise TimeoutError("private provider error")
+        if prompt == prompts.SYNTHESIZER:
+            return "已根据第3页解释输入和输出。"
+        return "原文证据，第3页。"
+
+    monkeypatch.setattr(runtime, "call_role", role)
+    events = [e async for e in runtime.run_agent(request_data)]
+    assert events[-1] == {"type": "done"}
+    assert "已根据第3页" in next(e["text"] for e in events if e["type"] == "delta")
+    assert "private provider" not in json.dumps(events)
+
+
+async def test_disabled_all_skills_still_routes_general(request_data):
+    from research_agent.agent.preparation import prepare_skills
+
+    async def route(*args):
+        return '{"mode":"general","skills":[],"diagram":false}'
+
+    tools = RunTools(request_data, asyncio.Queue())
+    await prepare_skills(request_data, tools, "你好", route)
+    assert request_data.general_task
+    assert tools.calls == 0
+
+
+async def test_search_count_cache_and_soft_stop(request_data, monkeypatch):
+    tools = RunTools(request_data, asyncio.Queue())
+    calls = []
+
+    async def search(query, count):
+        calls.append((query, count))
+        return [{"title": "Evidence", "url": "https://example.org/paper", "text": "method"}]
+
+    monkeypatch.setattr(tools.provider, "search", search)
+    await tools.invoke("search_web", {"query": "ECG", "count": 3})
+    await tools.invoke("search_web", {"query": "ECG", "count": 3})
+    request_data.stop_research = True
+    result = await tools.invoke("search_web", {"query": "new", "count": 3})
+    assert result["is_error"]
+    assert calls == [("ECG", 3)]
+    assert "Evidence" in request_data.checkpoint
+
+
+async def test_time_budget_requests_finalization_without_cancelling(request_data):
+    from research_agent.jobs import JobManager
+
+    request_data.settings.agent_timeout_seconds = 0
+    request_data.event_queue = asyncio.Queue()
+    worker = asyncio.current_task()
+    await JobManager._watch_active(request_data, worker)
+    assert request_data.stop_research
+    assert not worker.cancelling()
+    assert (await request_data.event_queue.get())["stage"] == "finalizing"
+
+
+def test_every_tool_parameter_has_description_and_search_count(request_data):
+    tools = RunTools(request_data, asyncio.Queue())
+
+    def check(schema):
+        for value in schema.get("properties", {}).values():
+            assert value.get("description")
+            check(value)
+        if "items" in schema:
+            check(schema["items"])
+
+    for name, _, schema in tools.definitions():
+        check(schema)
+        if name in {"search_web", "search_arxiv"}:
+            assert schema["properties"]["count"]["default"] == 5

@@ -68,6 +68,7 @@ class RunInput(BaseModel):
     message: str = Field(min_length=1, max_length=16000)
     document_ids: list[str] = Field(default_factory=list, max_length=10)
     skill_ids: list[str] = Field(default_factory=list, max_length=5)
+    disabled_builtin_skill_ids: list[str] = Field(default_factory=list, max_length=10)
 
 
 class MemoryInput(BaseModel):
@@ -205,6 +206,7 @@ async def create_run(
                 "files": {r.path: {"content": r.content, "size": r.size} for r in resources},
             }
         )
+    skills = [s for s in skills if s.get("id") not in body.disabled_builtin_skill_ids]
     history = [
         public(row, "role content")
         for row in db.scalars(
@@ -502,7 +504,10 @@ async def retry_document(
 
 @router.get("/documents/{document_id}/download")
 def download_document(
-    document_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(database)
+    document_id: str,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(database),
 ):
     doc = owned(db, Document, document_id, user.id)
     FileStore(request.app.state.settings).ensure_local(Path(doc.path))
@@ -597,7 +602,10 @@ async def upload_skill(
 
 @router.delete("/skills/{skill_id}")
 def delete_skill(
-    skill_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(database)
+    skill_id: str,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(database),
 ):
     row = owned(db, Skill, skill_id, user.id)
     folder = request.app.state.settings.data_dir / "skills" / user.id
@@ -611,8 +619,12 @@ def delete_skill(
 
 
 @router.get("/skills/{skill_id}/download")
-def download_skill(skill_id: str, request: Request, user: User = Depends(current_user),
-                   db: Session = Depends(database)):
+def download_skill(
+    skill_id: str,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(database),
+):
     row = owned(db, Skill, skill_id, user.id)
     folder = request.app.state.settings.data_dir / "skills" / user.id
     store = FileStore(request.app.state.settings)

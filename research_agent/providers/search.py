@@ -45,20 +45,20 @@ class SearchProvider:
 
     async def _request(self, method: str, url: str, **kwargs) -> httpx.Response:
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(35, connect=10),
+            timeout=httpx.Timeout(35, connect=8),
             transport=self.transport,
             follow_redirects=False,
             trust_env=False,
         ) as client:
-            for attempt in range(3):
+            for attempt in range(2):
                 try:
                     response = await client.request(method, url, **kwargs)
                 except (httpx.TimeoutException, httpx.NetworkError) as exc:
-                    if attempt == 2:
+                    if attempt == 1:
                         raise ProviderError("检索服务暂时无法连接，请稍后重试。") from exc
                     await asyncio.sleep(0.5 * (2**attempt))
                     continue
-                if response.status_code in {429, 500, 502, 503, 504} and attempt < 2:
+                if response.status_code in {429, 500, 502, 503, 504} and attempt < 1:
                     await asyncio.sleep(0.5 * (2**attempt))
                     continue
                 if response.is_error or response.is_redirect:

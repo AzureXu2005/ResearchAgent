@@ -409,3 +409,29 @@ def test_waiting_question_can_be_cancelled(client, app):
     assert client.post(f"/api/runs/{run['id']}/cancel").status_code == 200
     assert client.get(f"/api/runs/{run['id']}").json()["status"] == "cancelled"
     assert not app.state.jobs.answers
+
+
+def test_run_excludes_disabled_builtin_skills(client, app):
+    register(client)
+    conversation_id = create_conversation(client)
+    seen = []
+
+    async def inspect(request):
+        seen.extend(s["name"] for s in request.skills)
+        yield {"type": "delta", "text": "ok"}
+        yield {"type": "done"}
+
+    app.state.jobs.runner = inspect
+    result = client.post(
+        f"/api/conversations/{conversation_id}/runs",
+        json={
+            "message": "分析论文",
+            "disabled_builtin_skill_ids": ["builtin:literature-review"],
+        },
+    )
+    assert result.status_code == 202
+    for _ in range(50):
+        if seen:
+            break
+        time.sleep(0.02)
+    assert seen == ["scientific-critical-thinking"]

@@ -20,6 +20,8 @@ class RunTools:
         self.sources: dict[str, dict] = {}
         self.artifacts: list[dict] = []
         self.calls = 0
+        self.search_calls = 0
+        self.cache = {}
         self._arxiv_lock = asyncio.Lock()
         self._arxiv_last = 0.0
 
@@ -61,7 +63,27 @@ class RunTools:
         try:
             if self.calls > 90:
                 raise ValueError("本轮工具调用已达上限，请使用已有证据完成并注明缺口。")
-            payload = await self.dispatch(name, values)
+            network = name in {"search_web", "search_arxiv", "search_tavily", "fetch_page"}
+            key = (name, json.dumps(values, sort_keys=True, ensure_ascii=False))
+            if key in self.cache:
+                payload = self.cache[key]
+            else:
+                if network and self.request.stop_research:
+                    raise ValueError(
+                        "检索已结束。不要再调用检索工具，请立即依据已有证据回答本轮问题并标明缺口。"
+                    )
+                if name.startswith("search_") and name != "search_knowledge":
+                    self.search_calls += 1
+                    if self.search_calls > 6:
+                        self.request.stop_research = True
+                        raise ValueError("已完成6次搜索，请停止扩展，按已有证据回答。")
+                payload = await self.dispatch(name, values)
+                if network:
+                    self.cache[key] = payload
+                if self.sources:
+                    from research_agent.agent.runtime import evidence_fallback
+
+                    self.request.checkpoint = evidence_fallback(self.request, self)
         except asyncio.CancelledError:
             await self.queue.put(
                 {
@@ -120,16 +142,16 @@ class RunTools:
             }
             return {"source_id": source["source_id"], **source["assessment"]}
         if name == "search_web":
-            return self.remember(await self.provider.search(args["query"], args.get("count", 8)))
+            return self.remember(await self.provider.search(args["query"], args.get("count", 5)))
         if name == "search_arxiv":
             # arXiv asks clients to space requests by at least three seconds.
             async with self._arxiv_lock:
                 now = asyncio.get_running_loop().time()
                 await asyncio.sleep(max(0, 3 - (now - self._arxiv_last)))
                 self._arxiv_last = asyncio.get_running_loop().time()
-                return self.remember(await self.provider.arxiv(args["query"], args.get("count", 8)))
+                return self.remember(await self.provider.arxiv(args["query"], args.get("count", 5)))
         if name == "search_tavily":
-            return self.remember(await self.provider.tavily(args["query"], args.get("count", 8)))
+            return self.remember(await self.provider.tavily(args["query"], args.get("count", 5)))
         if name == "fetch_page":
             value = await self.provider.fetch(args["url"])
             offset = max(0, args.get("offset", 0))
@@ -329,7 +351,7 @@ class RunTools:
                 [
                     (
                         "create_diagram",
-                        "生成结构化SVG：stage为从左到右阶段、lane为上下分支；边必须标注数据/依赖；训练反馈用dashed。",
+                        "通过配置的 draw.io MCP 创建可编辑图；未配置时生成SVG。stage为阶段列，lane为分支行；边标注数据，训练反馈用dashed。",
                         DIAGRAM_SCHEMA,
                     ),
                     (
@@ -339,18 +361,86 @@ class RunTools:
                     ),
                 ]
             )
+        for index, (name, description, schema) in enumerate(definitions):
+            if name in {"search_web", "search_arxiv", "search_tavily"}:
+                schema = {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "与当前问题直接相关的搜索式；arXiv支持字段语法。",
+                            "minLength": 1,
+                            "maxLength": 128 if name == "search_web" else 400,
+                        },
+                        "count": {
+                            "type": "integer",
+                            "description": "本次最多返回的候选条数，默认5，建议3–5；不是搜索轮数。",
+                            "default": 5,
+                            "minimum": 1,
+                            "maximum": 10,
+                        },
+                    },
+                    "required": ["query"],
+                }
+            definitions[index] = (name, description, self.json_schema(schema))
         return definitions
 
     @staticmethod
     def json_schema(schema: dict) -> dict:
-        if schema.get("type") == "object":
-            return {**schema, "additionalProperties": False}
-        return {
-            "type": "object",
-            "properties": {key: {"type": "string"} for key in schema},
-            "required": list(schema),
-            "additionalProperties": False,
+        from copy import deepcopy
+
+        descriptions = {
+            "query": "搜索关键词或需要知识库回答的问题。",
+            "question": "需要用户回答的一个关键问题。",
+            "reason": "必须澄清或作出此评估的具体依据。",
+            "options": "2–3个互斥候选答案，用户也可自由输入。",
+            "source_id": "本轮工具返回的来源编号，例如S1。",
+            "relevance": "direct完全匹配；partial部分匹配；excluded无关；uncertain待核实。",
+            "matched_criteria": "已满足的用户条件及证据。",
+            "unmet_criteria": "尚未满足或未核实的用户条件。",
+            "url": "要读取的公开HTTP(S)网页或PDF地址。",
+            "offset": "从0开始的字符偏移量，用于继续读取，不是页码。",
+            "document_id": "list_documents或本轮附件目录返回的文档ID。",
+            "find": "在文档中定位的关键词；省略则按offset读取。",
+            "name": "技能目录中的名称；创建附件时为带后缀的文件名。",
+            "path": "技能目录列出的相对路径，默认SKILL.md。",
+            "content": "要保存的完整UTF-8文本；不会执行其中代码。",
+            "title": "图的标题。",
+            "description": "图的用途、关键路径及证据说明。",
+            "nodes": "图中节点，每项定义一个操作或数据。",
+            "edges": "有向连接，端点必须引用已有节点ID。",
+            "id": "节点的唯一标识，供边引用。",
+            "label": "显示的节点名称或边传递的数据。",
+            "detail": "节点执行的具体操作。",
+            "stage": "从左向右的阶段列号，0开始。",
+            "lane": "从上向下的并行分支行号，0开始；节点不能占相同网格。",
+            "group": "模块分组，如训练、推理或预处理。",
+            "type": "节点形状或类型。",
+            "source": "边起点的节点ID。",
+            "target": "边终点的节点ID。",
+            "style": "solid实线为数据流，dashed虚线为训练约束或反馈。",
         }
+        result = (
+            deepcopy(schema)
+            if schema.get("type") == "object"
+            else {
+                "type": "object",
+                "properties": {key: {"type": "string"} for key in schema},
+                "required": list(schema),
+            }
+        )
+
+        def describe(node):
+            if node.get("type") == "object":
+                node["additionalProperties"] = False
+            for key, value in node.get("properties", {}).items():
+                value.setdefault("description", descriptions.get(key, key))
+                describe(value)
+            if isinstance(node.get("items"), dict):
+                describe(node["items"])
+
+        describe(result)
+        return result
 
     def functions(self, allow_artifacts: bool = True) -> list[FunctionTool]:
         registered = []

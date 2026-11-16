@@ -13,8 +13,9 @@ def clean_json(raw: str) -> str:
 
 
 async def prepare_skills(request, tools, context, call_role):
-    if not request.skills:
-        return context, False
+    await tools.queue.put(
+        {"type": "status", "stage": "routing", "message": "识别本轮任务与需要的技能"}
+    )
     catalog = [
         {
             "name": s["name"],
@@ -67,7 +68,10 @@ async def prepare_skills(request, tools, context, call_role):
 
 async def ensure_diagram(request, tools, content, call_role):
     """A requested diagram must become an actual artifact, not an invisible HTML answer."""
-    if any(a["media_type"] in {"image/svg+xml", "application/vnd.jgraph.mxfile"} for a in tools.artifacts):
+    if any(
+        a["media_type"] in {"image/svg+xml", "application/vnd.jgraph.mxfile"}
+        for a in tools.artifacts
+    ):
         return
     failure = ""
     for _ in range(2):

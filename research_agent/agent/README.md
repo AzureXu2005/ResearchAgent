@@ -14,9 +14,13 @@ output becomes the assistant message; every tool call and delegated sub-task sta
 available in the execution trace.
 
 Specialist roles remain as optional, bounded delegations via the `delegate_task` tool:
-`investigate` (evidence search and close reading, scoped tools), `review` (independent
-verification), `deep_analysis` (derivation), `synthesize` (final-draft writing). Each
-delegation is a fresh SDK session with its own turn budget and cannot delegate further.
+`investigate` (文献搜寻与证据检索, search plus document reading), `review` (独立复核,
+may read attached originals but never searches), `deep_analysis` (研读论文与方法论述,
+reads attached documents and may search when the task requires it), and `synthesize`
+(整理资料, artifact creation only). Each delegation is a fresh SDK session with its own
+turn budget and cannot delegate further. Unexpected sub-agent failures are converted
+into actionable messages that name the specialist and the exception type, and are
+logged server-side for diagnosis.
 
 Budget awareness: the supervisor's instructions are re-rendered on every model call and
 include the live remaining model turns, search calls and tool calls, so it can plan how

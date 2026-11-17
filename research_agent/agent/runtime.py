@@ -44,7 +44,7 @@ trace_provider.set_disabled(True)
 set_trace_provider(trace_provider)
 
 # Roles allowed to use DeepSeek's thinking mode: they run without tools.
-THINKING_ROLES = {prompts.DIAGRAM, prompts.DEEP_ANALYSIS, prompts.SYNTHESIZER, prompts.REVIEWER}
+THINKING_ROLES = {prompts.DIAGRAM, prompts.DEEP_ANALYSIS, prompts.SYNTHESIZER, prompts.REVIEWER, prompts.SUPERVISOR}
 
 
 @dataclass
@@ -125,7 +125,7 @@ async def call_role(
         answer = await _query_role(
             request, role_prompt, content, max_turns, tools, allow_artifacts, deny
         )
-    except BaseException:
+    except BaseException as exc:
         if queue:
             await queue.put(
                 {
@@ -133,7 +133,7 @@ async def call_role(
                     "id": trace_id,
                     "status": "failed",
                     "duration_ms": round((monotonic() - started) * 1000),
-                    "output": "阶段未完成，请检查后续错误事件。",
+                    "output": f"阶段未完成（{type(exc).__name__}），请检查后续错误事件。",
                 }
             )
         raise
@@ -236,29 +236,33 @@ async def _query_role(
                         "message": f"{role_name(role_prompt)}已达到检索轮次预算，正在根据已有证据收尾",
                     }
                 )
-            # Reuse completed calls, without hidden reasoning or another search loop.
-            # call_role also compresses oversized evidence before the bounded final call.
-            completed = [
-                item.to_input_item()
-                for item in exc.run_data.new_items
-                if item.type in {"tool_call_item", "tool_call_output_item", "message_output_item"}
-            ]
             if role_prompt == prompts.SUPERVISOR:
                 request.stop_research = True
-            # No tools, recursion or compaction in the final call. Keep each result bounded.
-            evidence = "\n".join(json.dumps(item, ensure_ascii=False)[:2000] for item in completed)
-            final_input = (
-                "用户本轮原始问题：\n"
-                + request.prompt
-                + "\n本阶段参考资料：\n"
-                + content[-6000:]
-                + "\n已完成的调用与产出：\n"
-                + evidence[-18000:]
-                + "\n减少调用工具次数，尽快依据现有证据输出本阶段结果，明确未核实项。"
-            )
             try:
+                # Reuse completed calls, without hidden reasoning or another search loop.
+                # call_role also compresses oversized evidence before the bounded final call.
+                completed = [
+                    item.to_input_item()
+                    for item in exc.run_data.new_items
+                    if item.type
+                    in {"tool_call_item", "tool_call_output_item", "message_output_item"}
+                ]
+                # No tools, recursion or compaction in the final call. Keep each result bounded.
+                evidence = "\n".join(
+                    json.dumps(item, ensure_ascii=False)[:2000] for item in completed
+                )
+                final_input = (
+                    "用户本轮原始问题：\n"
+                    + request.prompt
+                    + "\n本阶段参考资料：\n"
+                    + content[-6000:]
+                    + "\n已完成的调用与产出：\n"
+                    + evidence[-18000:]
+                    + "\n减少调用工具次数，尽快依据现有证据输出本阶段结果，明确未核实项。"
+                )
                 return await _query_role(request, role_prompt, final_input, 1)
             except Exception:
+                logger.warning("Budget finalization failed", exc_info=False)
                 return request.checkpoint or evidence_fallback(request, tools)
     text = result.final_output
     if not isinstance(text, str) or not text.strip():
@@ -269,16 +273,16 @@ async def _query_role(
 def role_name(prompt: str) -> str:
     for key, label in [
         ("SUPERVISOR", "研究主管"),
-        ("INVESTIGATOR", "调查"),
-        ("SYNTHESIZER", "综合"),
-        ("REVIEWER", "复核"),
+        ("INVESTIGATOR", "文献检索"),
+        ("SYNTHESIZER", "整理资料"),
+        ("REVIEWER", "独立复核"),
         ("COMPACTOR", "上下文整理"),
         ("CONTEXT_NOTE", "上下文笔记"),
         ("MEMORY", "长期记忆"),
         ("SKILL_ROUTER", "技能选择"),
         ("DIAGRAM", "图形结构设计"),
         ("GENERAL", "日常问答"),
-        ("DEEP_ANALYSIS", "深度分析"),
+        ("DEEP_ANALYSIS", "论文研读"),
     ]:
         if prompt == getattr(prompts, key):
             return label

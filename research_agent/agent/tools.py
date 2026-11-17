@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from pathlib import PurePath
 from time import monotonic
 from uuid import uuid4
@@ -10,6 +11,8 @@ from agents import FunctionTool
 
 from research_agent.diagrams import DIAGRAM_SCHEMA, render_diagram
 from research_agent.providers.search import ProviderError, SearchProvider
+
+logger = logging.getLogger(__name__)
 
 
 class RunTools:
@@ -105,8 +108,14 @@ class RunTools:
         except Exception as exc:
             from research_agent.agent.runtime import AgentFailure
 
-            message = str(exc) if isinstance(exc, AgentFailure) else "工具暂时不可用，请使用其他来源或明确说明证据缺口。"
-            payload, error = {"error": message}, True
+            if isinstance(exc, AgentFailure):
+                payload = {"error": str(exc)}
+            else:
+                logger.warning("Tool %s failed: %s", name, type(exc).__name__)
+                payload = {
+                    "error": f"工具暂时不可用（{type(exc).__name__}），请使用其他来源或明确说明证据缺口。"
+                }
+            error = True
         await self.queue.put(
             {
                 "type": "step_end",
@@ -161,9 +170,19 @@ class RunTools:
                 now = asyncio.get_running_loop().time()
                 await asyncio.sleep(max(0, 3 - (now - self._arxiv_last)))
                 self._arxiv_last = asyncio.get_running_loop().time()
-                return self._notice_if_documents_unread(
-                    self.remember(await self.provider.arxiv(args["query"], args.get("count", 5)))
+                results = self.remember(
+                    await self.provider.arxiv(args["query"], args.get("count", 5))
                 )
+            if not results:
+                return {
+                    "results": [],
+                    "notice": (
+                        "arXiv 未返回匹配结果。请改用英文关键词与字段语法重试"
+                        "（如 all:diffusion model molecule generation、ti:graph neural network），"
+                        "中文自然语言通常检索不到；也可以改用 search_web。"
+                    ),
+                }
+            return self._notice_if_documents_unread(results)
         if name == "search_tavily":
             return self._notice_if_documents_unread(
                 self.remember(await self.provider.tavily(args["query"], args.get("count", 5)))
@@ -288,32 +307,39 @@ class RunTools:
 
     async def run_delegation(self, args: dict) -> dict:
         from research_agent.agent import prompts
-        from research_agent.agent.runtime import call_role
+        from research_agent.agent.runtime import AgentFailure, call_role, role_name
 
         task_type = args.get("task_type")
         task = str(args.get("task", "")).strip()
+        # Each specialist gets exactly the tools its role needs. Read-only roles share
+        # the request-scoped tools but can never delegate, ask the user, or create
+        # artifacts. The reviewer may read attached originals but must not search.
+        read_only_deny = {"delegate_task", "ask_user"}
+        reviewer_deny = read_only_deny | {
+            "assess_source",
+            "search_web",
+            "search_arxiv",
+            "search_tavily",
+            "fetch_page",
+            "search_knowledge",
+            "read_skill",
+        }
+        synthesizer_deny = read_only_deny | {
+            "assess_source",
+            "search_web",
+            "search_arxiv",
+            "search_tavily",
+            "fetch_page",
+            "search_knowledge",
+            "list_documents",
+            "read_document",
+            "read_skill",
+        }
         mapping = {
-            "investigate": (prompts.INVESTIGATOR, 8, {"delegate_task", "ask_user"}, False),
-            "review": (prompts.REVIEWER, 2, None, False),
-            "deep_analysis": (prompts.DEEP_ANALYSIS, 2, None, False),
-            "synthesize": (
-                prompts.SYNTHESIZER,
-                3,
-                {
-                    "delegate_task",
-                    "ask_user",
-                    "assess_source",
-                    "search_web",
-                    "search_arxiv",
-                    "search_tavily",
-                    "fetch_page",
-                    "search_knowledge",
-                    "list_documents",
-                    "read_document",
-                    "read_skill",
-                },
-                True,
-            ),
+            "investigate": (prompts.INVESTIGATOR, 10, read_only_deny, False),
+            "review": (prompts.REVIEWER, 3, reviewer_deny, False),
+            "deep_analysis": (prompts.DEEP_ANALYSIS, 12, read_only_deny, False),
+            "synthesize": (prompts.SYNTHESIZER, 3, synthesizer_deny, True),
         }
         if task_type not in mapping:
             raise ValueError("task_type 必须是 investigate、review、deep_analysis 或 synthesize。")
@@ -330,15 +356,31 @@ class RunTools:
             + self.ledger(800)
         )
         tools = None if deny is None else self
-        output = await call_role(
-            self.request,
-            role_prompt,
-            content,
-            max_turns,
-            tools,
-            allow_artifacts=allow_artifacts,
-            deny=deny or frozenset(),
-        )
+        try:
+            output = await call_role(
+                self.request,
+                role_prompt,
+                content,
+                max_turns,
+                tools,
+                allow_artifacts=allow_artifacts,
+                deny=deny or frozenset(),
+            )
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            logger.warning(
+                "Delegation %s failed: %s", task_type, type(exc).__name__, exc_info=False
+            )
+            raise AgentFailure(
+                f"{role_name(role_prompt)}子智能体执行失败（{type(exc).__name__}），"
+                "请自行完成该子任务，或调整任务描述后重新委托。"
+            ) from None
+        if not output or not output.strip():
+            raise ValueError(
+                f"{role_name(role_prompt)}子智能体没有返回有效内容，"
+                "请在任务描述中补充具体要求后重试。"
+            )
         return {"task_type": task_type, "output": output[:16000]}
 
     async def artifact(self, name: str, media_type: str, content: str) -> dict:
@@ -402,7 +444,7 @@ class RunTools:
             ("search_web", "DeepSeek 多角度网络检索，单个搜索式最多128字符。", {"query": str}),
             (
                 "search_arxiv",
-                "arXiv 元数据与摘要搜索；使用 all:、ti:、au: 和 AND/OR 语法。",
+                "arXiv 元数据与摘要搜索；必须用英文关键词与字段语法（all:、ti:、au: 加 AND/OR），中文自然语言通常查不到。",
                 {"query": str},
             ),
             (
@@ -434,7 +476,7 @@ class RunTools:
             ),
             (
                 "delegate_task",
-                "把明确子任务交给专职子智能体并返回结果：investigate=文献搜寻与证据检索智能体；review=独立复核智能体；deep_analysis=研读论文与方法论述智能体；synthesize=整理资料智能体。",
+                "把明确子任务交给专职子智能体并返回结果：investigate=文献搜寻与证据检索；review=独立复核（可读附件原文核对，不检索）；deep_analysis=研读论文与方法论述（可读附件、按需检索）；synthesize=整理资料成最终回答（只能生成附件）。",
                 {
                     "type": "object",
                     "properties": {

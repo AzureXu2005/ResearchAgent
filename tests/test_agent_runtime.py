@@ -516,12 +516,80 @@ async def test_delegate_task_runs_specialist_with_scoped_tools(request_data, mon
     assert result["output"] == "调查结果：证据X"
     role_prompt, max_turns, deny, has_tools = calls[0]
     assert role_prompt == prompts.INVESTIGATOR
-    assert max_turns == 8
+    assert max_turns == 10
     assert deny == {"delegate_task", "ask_user"}
     assert has_tools
     assert tools.delegations == 1
     error = await tools.invoke("delegate_task", {"task_type": "unknown", "task": "x"})
     assert error["is_error"]
+
+
+async def test_deep_analysis_delegation_can_read_documents(request_data, monkeypatch):
+    from research_agent.agent import prompts, runtime
+
+    calls = []
+
+    async def fake_call(request, role_prompt, content, max_turns, tools=None, **kwargs):
+        calls.append((role_prompt, max_turns, tools, kwargs.get("deny", frozenset())))
+        return "研读结果：方法要点"
+
+    monkeypatch.setattr(runtime, "call_role", fake_call)
+    tools = RunTools(request_data, asyncio.Queue())
+    result = await tools.dispatch(
+        "delegate_task", {"task_type": "deep_analysis", "task": "研读附件论文的方法章节"}
+    )
+    assert "研读结果" in result["output"]
+    role_prompt, max_turns, passed_tools, deny = calls[0]
+    assert role_prompt == prompts.DEEP_ANALYSIS
+    assert max_turns == 12
+    assert passed_tools is tools
+    assert deny == {"delegate_task", "ask_user"}
+
+
+async def test_review_delegation_may_read_documents_but_not_search(request_data, monkeypatch):
+    from research_agent.agent import runtime
+
+    calls = []
+
+    async def fake_call(request, role_prompt, content, max_turns, tools=None, **kwargs):
+        calls.append((role_prompt, tools, kwargs.get("deny", frozenset())))
+        return "复核结果"
+
+    monkeypatch.setattr(runtime, "call_role", fake_call)
+    tools = RunTools(request_data, asyncio.Queue())
+    await tools.dispatch("delegate_task", {"task_type": "review", "task": "核对草稿数字"})
+    _, passed_tools, deny = calls[0]
+    assert passed_tools is tools
+    assert "search_web" in deny and "read_document" not in deny and "delegate_task" in deny
+
+
+async def test_delegation_failure_reports_specialist_and_exception_type(request_data, monkeypatch):
+    from research_agent.agent import runtime
+
+    async def failing_call(*args, **kwargs):
+        raise RuntimeError("internal detail that must not leak")
+
+    monkeypatch.setattr(runtime, "call_role", failing_call)
+    tools = RunTools(request_data, asyncio.Queue())
+    result = await tools.invoke(
+        "delegate_task", {"task_type": "investigate", "task": "检索"}
+    )
+    assert result["is_error"]
+    text = json.loads(result["content"][0]["text"])["error"]
+    assert "文献检索" in text and "RuntimeError" in text
+    assert "internal detail" not in text
+
+
+async def test_arxiv_empty_results_return_english_syntax_hint(request_data, monkeypatch):
+    tools = RunTools(request_data, asyncio.Queue())
+
+    async def arxiv(query, count):
+        return []
+
+    monkeypatch.setattr(tools.provider, "arxiv", arxiv)
+    result = await tools.dispatch("search_arxiv", {"query": "扩散模型分子生成"})
+    assert result["results"] == []
+    assert "英文关键词" in result["notice"]
 
 
 async def test_search_nudges_agent_toward_attached_documents(request_data, monkeypatch):

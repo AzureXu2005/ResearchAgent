@@ -12,25 +12,31 @@ from agents import FunctionTool
 from research_agent.diagrams import DIAGRAM_SCHEMA, render_diagram
 from research_agent.providers.search import ProviderError, SearchProvider
 
+# 调用链：definitions 声明工具 → functions 注册到 SDK → handler 校验 → invoke 管理 → dispatch 执行。
 logger = logging.getLogger(__name__)
 
 
+# 一轮请求的工具容器；主管与子 Agent 共享实例，因此共享预算、证据和产物。
 class RunTools:
     def __init__(self, request, queue: asyncio.Queue):
         self.request = request
         self.queue = queue
         self.provider = SearchProvider(request.settings)
+        # sources 是可引用来源账本，不是长期记忆；artifacts 暂存交给外层保存的产物事件。
         self.sources: dict[str, dict] = {}
         self.artifacts: list[dict] = []
+        # 调用总数、搜索数、委派数分别计数；附件阅读数用于提醒先读用户已提供的资料。
         self.calls = 0
         self.search_calls = 0
         self.delegations = 0
         self.document_reads = 0
+        # 相同工具名和参数的网络结果在本轮复用；arXiv 锁控制请求间隔。
         self.cache = {}
         self._search_notice_sent = False
         self._arxiv_lock = asyncio.Lock()
         self._arxiv_last = 0.0
 
+    # 合并检索/阅读结果，按 URL 或“文档ID:片段位置”去重，并分配 S1、S2 等来源编号。
     def remember(self, values: list[dict]) -> list[dict]:
         result = []
         for value in values:
@@ -43,13 +49,16 @@ class RunTools:
             result.append({**saved, "text": str(value.get("text", ""))[:16000]})
         return result
 
+    # 将账本压缩成带短摘录的 JSON，供主管或子 Agent 使用，避免反复携带全文。
     def ledger(self, excerpt_chars: int = 600) -> str:
         return json.dumps(
             [{**v, "text": str(v.get("text", ""))[:excerpt_chars]} for v in self.sources.values()],
             ensure_ascii=False,
         )
 
+    # 统一调用边界：轨迹、预算、缓存、错误转换都在这里处理，具体业务交给 dispatch。
     async def invoke(self, name: str, values: dict) -> dict:
+        # 缓存命中和失败尝试也计入工具总调用数；只有实际尝试搜索才增加搜索计数。
         self.calls += 1
         trace_id, started = str(uuid4()), monotonic()
         schemas = {n: schema for n, _, schema in self.definitions(True)}
@@ -70,10 +79,12 @@ class RunTools:
             if self.calls > self.request.settings.agent_tool_call_limit:
                 raise ValueError("本轮工具调用已达上限，请使用已有证据完成并注明缺口。")
             network = name in {"search_web", "search_arxiv", "search_tavily", "fetch_page"}
+            # 参数排序后序列化，使仅键顺序不同的调用也能命中同一缓存。
             key = (name, json.dumps(values, sort_keys=True, ensure_ascii=False))
             if key in self.cache:
                 payload = self.cache[key]
             else:
+                # 软停止只阻止新的联网请求；已有缓存仍可读取，本地附件工具仍可使用。
                 if network and self.request.stop_research:
                     raise ValueError(
                         "检索已结束。不要再调用检索工具，请立即依据已有证据回答本轮问题并标明缺口。"
@@ -88,10 +99,12 @@ class RunTools:
                 payload = await self.dispatch(name, values)
                 if network:
                     self.cache[key] = payload
+                # 每次取得来源后更新纯文本检查点，后续模型失败也能向用户交付已有资料。
                 if self.sources:
                     from research_agent.agent.runtime import evidence_fallback
 
                     self.request.checkpoint = evidence_fallback(self.request, self)
+        # 用户取消需向上传播，不能作为普通工具错误吞掉，否则后台任务会继续运行。
         except asyncio.CancelledError:
             await self.queue.put(
                 {
@@ -128,17 +141,20 @@ class RunTools:
         return self.result(payload, error)
 
     @staticmethod
+    # 统一模型可见的返回结构；工具失败以 is_error 标识，让 Agent 决定换来源或说明缺口。
     def result(value, error=False) -> dict:
         return {
             "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],
             "is_error": error,
         }
 
+    # 工具分发层只允许预先实现的能力，不提供任意命令执行或任意文件路径访问。
     async def dispatch(self, name: str, args: dict):
         if name == "ask_user":
             if not self.request.ask_user:
                 raise ValueError("本轮不支持交互，请在最终回复中说明缺失信息。")
             return {"answer": await self.request.ask_user(args)}
+        # 相关性判断必须关联本轮真实来源；direct 不能同时存在未满足的硬条件。
         if name == "assess_source":
             source = next(
                 (s for s in self.sources.values() if s.get("source_id") == args["source_id"]), None
@@ -187,6 +203,7 @@ class RunTools:
             return self._notice_if_documents_unread(
                 self.remember(await self.provider.tavily(args["query"], args.get("count", 5)))
             )
+        # offset 是字符偏移量：每次只返回一个窗口，并告知是否还有后续正文。
         if name == "fetch_page":
             value = await self.provider.fetch(args["url"])
             offset = max(0, args.get("offset", 0))
@@ -199,6 +216,7 @@ class RunTools:
                 "total_characters": len(text),
                 "has_more": offset + 16000 < len(text),
             }
+        # 私有知识库的用户范围由注入的回调保证；本轮附件则在下方再次检查授权目录。
         if name == "search_knowledge":
             return self.remember(await self.request.knowledge_search(args["query"]))
         if name == "list_documents":
@@ -206,6 +224,7 @@ class RunTools:
                 {"id": d["id"], "name": d["name"], "characters": len(d["text"])}
                 for d in self.request.documents
             ]
+        # 按文档 ID 找本轮授权附件，可用 find 定位、offset 续读，并把片段加入来源账本。
         if name == "read_document":
             document = next(
                 (d for d in self.request.documents if d["id"] == args["document_id"]), None
@@ -239,6 +258,7 @@ class RunTools:
                 "total_characters": len(text),
                 "has_more": offset + self.request.settings.read_window_chars < len(text),
             }
+        # 只读取本轮允许的技能及其资源；读取脚本文本不等于执行脚本。
         if name == "read_skill":
             skill = next((s for s in self.request.skills if s["name"] == args["name"]), None)
             if skill is None:
@@ -246,6 +266,7 @@ class RunTools:
             from research_agent.skills import read_skill_resource
 
             return read_skill_resource(skill, args.get("path", "SKILL.md"), args.get("offset", 0))
+        # 当前实现先交付 SVG；配置 draw.io MCP 时额外生成可编辑文件，后者失败不影响 SVG。
         if name == "create_diagram":
             # The SVG artifact is always delivered; the editable draw.io file is an
             # optional enhancement and its failure must not block the diagram.
@@ -271,6 +292,7 @@ class RunTools:
                 except Exception as exc:
                     result["drawio_note"] = f"draw.io MCP 不可用（{type(exc).__name__}），已交付 SVG 版本。"
             return result
+        # 产物只允许白名单文本后缀和不含路径的文件名；这里不执行生成的代码。
         if name == "create_file":
             filename, content = args["name"], args["content"]
             if (
@@ -286,6 +308,7 @@ class RunTools:
             return await self.artifact(filename, "text/plain", content)
         raise ValueError("未知工具。")
 
+    # 若尚未读附件却开始联网，只提醒一次；这是提示而非禁止搜索。
     def _notice_if_documents_unread(self, payload):
         """Once per run, remind the agent that attached documents may already answer
         the question before it spends search budget."""
@@ -305,6 +328,7 @@ class RunTools:
             }
         return payload
 
+    # 委派的是有预算和权限限制的独立角色调用，结果回到主管，不直接作为最终回答发布。
     async def run_delegation(self, args: dict) -> dict:
         from research_agent.agent import prompts
         from research_agent.agent.runtime import AgentFailure, call_role, role_name
@@ -335,6 +359,7 @@ class RunTools:
             "read_document",
             "read_skill",
         }
+        # 元组依次指定提示词、最多模型轮次、禁用工具集合、是否可创建产物。
         mapping = {
             "investigate": (prompts.INVESTIGATOR, 10, read_only_deny, False),
             "review": (prompts.REVIEWER, 3, reviewer_deny, False),
@@ -349,6 +374,7 @@ class RunTools:
             raise ValueError("本轮委派次数已达上限，请自行完成剩余工作。")
         self.delegations += 1
         role_prompt, max_turns, deny, allow_artifacts = mapping[task_type]
+        # 子角色接收明确子任务与来源账本；不直接继承主管全部 SDK 消息历史。
         content = (
             "被委派的子任务：\n"
             + task
@@ -383,6 +409,7 @@ class RunTools:
             )
         return {"task_type": task_type, "output": output[:16000]}
 
+    # 发出产物事件并返回引用信息；实际持久化由消费队列事件的外层任务管理器负责。
     async def artifact(self, name: str, media_type: str, content: str) -> dict:
         if len(self.artifacts) >= 12:
             raise ValueError("本轮附件数量已达上限。")
@@ -397,6 +424,7 @@ class RunTools:
         await self.queue.put(artifact)
         return {"artifact_id": artifact["id"], "name": name, "status": "created"}
 
+    # 声明模型可见的工具名、用途和参数 Schema；增加工具时也需在 dispatch 实现执行逻辑。
     def definitions(self, allow_artifacts: bool = True):
         definitions = [
             (
@@ -545,6 +573,7 @@ class RunTools:
         return definitions
 
     @staticmethod
+    # 将简写参数转换为 JSON Schema，递归补充说明并禁止未声明字段；深拷贝避免修改原定义。
     def json_schema(schema: dict) -> dict:
         from copy import deepcopy
 
@@ -603,10 +632,12 @@ class RunTools:
         describe(result)
         return result
 
+    # 将声明转换为 SDK FunctionTool；这里的 handler 是模型调用工具时真正执行的回调。
     def functions(self, allow_artifacts: bool = True) -> list[FunctionTool]:
         registered = []
         for name, description, schema in self.definitions(allow_artifacts):
 
+            # tool_name=name 用默认参数捕获当前工具名，避免循环闭包全部指向最后一个工具。
             async def handler(context, arguments: str, tool_name=name):
                 values = json.loads(arguments)
                 # Validate optional/non-strict JSON schemas before tool dispatch.
@@ -614,6 +645,7 @@ class RunTools:
 
                 spec = next(s for n, _, s in self.definitions(allow_artifacts) if n == tool_name)
                 try:
+                    # 非严格 Schema 模式仍在服务端校验，参数不合法时不进入真实工具调用。
                     validate(values, self.json_schema(spec))
                 except ValidationError:
                     return json.dumps({"error": "工具参数不符合 Schema，请修正后重试。"})

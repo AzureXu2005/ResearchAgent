@@ -36,6 +36,8 @@ from research_agent.agent.preparation import ensure_diagram, prepare_skills
 from research_agent.agent.tools import RunTools
 from research_agent.config import Settings
 
+# 阅读主线：run_agent → _workflow → context_for / prepare_skills → call_role → _query_role。
+# 主主管可通过 tools.py 的 delegate_task 委派子任务；回复后的笔记提取在独立入口完成。
 logger = logging.getLogger(__name__)
 # This application stores its own tenant-scoped trace. Do not initialize the
 # SDK's cloud exporter (or require an OpenAI key) when DeepSeek is the provider.
@@ -47,11 +49,14 @@ set_trace_provider(trace_provider)
 THINKING_ROLES = {prompts.DIAGRAM, prompts.DEEP_ANALYSIS, prompts.SYNTHESIZER, prompts.REVIEWER, prompts.SUPERVISOR}
 
 
+# 一轮请求的共享状态：身份、问题、资料、配置与回调由调用方注入，主管和子 Agent 共用。
 @dataclass
 class AgentRequest:
     user_id: str
     conversation_id: str
+    # 本轮用户原话始终单独保留，不能被历史摘要或子任务描述替代。
     prompt: str
+    # history/summary 是会话短期上下文；memories 是调用方加载的长期用户信息。
     history: list[dict]
     summary: str
     memories: list[dict]
@@ -59,20 +64,27 @@ class AgentRequest:
     documents: list[dict]
     workspace: Path
     settings: Settings
+    # 通过回调访问用户知识库、提问或保存记忆，运行时无需直接操作业务数据库。
     knowledge_search: Callable[[str], Awaitable[list[dict]]]
     ask_user: Callable[[dict], Awaitable[str]] | None = None
     remember: Callable[[list[dict]], Awaitable[int]] | None = None
+    # waiting 供外层计时器排除人机交互等待；stop_research 阻止新增联网调用。
     waiting: bool = False
     general_task: bool = False
     stop_research: bool = False
+    # 保存可交付的阶段结果，后续模型或工具失败时用作兜底。
     checkpoint: str = ""
+    # Agent/工具把轨迹与结果放入队列，run_agent 再异步交给外层任务管理器。
     event_queue: asyncio.Queue | None = field(default=None, repr=False)
 
 
+# 可向用户展示的业务异常；原始第三方异常不直接暴露，防止泄漏请求细节。
 class AgentFailure(RuntimeError):
     pass
 
 
+# 角色调用外层：记录阶段开始/结束事件、控制输入长度，再交给 SDK 执行。
+# tools=None 表示无工具调用；allow_artifacts 控制产物工具，deny 进一步排除指定工具。
 async def call_role(
     request: AgentRequest,
     role_prompt: str,
@@ -85,6 +97,7 @@ async def call_role(
     from time import monotonic
     from uuid import uuid4
 
+    # 同一个 trace_id 配对开始/结束事件，耗时使用单调时钟，避免系统时间调整影响。
     trace_id, started = str(uuid4()), monotonic()
     queue = request.event_queue
     if queue:
@@ -110,6 +123,7 @@ async def call_role(
                 }
             )
         # One bounded compaction call; never recursively summarize a growing tool log.
+        # 超长输入只取首尾片段做一次压缩；中间内容可能省略，完整记录仍在轨迹中。
         selected = (
             content[: budget // 3]
             + "\n[中间参考内容省略；完整记录保留在轨迹]\n"
@@ -150,6 +164,7 @@ async def call_role(
     return answer
 
 
+# SDK 调用内层：创建本次角色的客户端、工具集、动态提示词与模型，处理轮次耗尽。
 async def _query_role(
     request: AgentRequest,
     role_prompt: str,
@@ -170,6 +185,7 @@ async def _query_role(
         http_client=httpx.AsyncClient(trust_env=False, timeout=60),
     ) as client:
         functions = tools.functions(allow_artifacts) if tools else []
+        # 子角色权限通过实际工具列表限制，不能只依赖提示词约束。
         if deny:
             functions = [f for f in functions if f.name not in deny]
         if role_prompt == prompts.GENERAL:
@@ -179,6 +195,7 @@ async def _query_role(
             # Self-introduction so the supervisor knows its own capabilities.
             base_instructions = prompts.TRUST + "\n" + prompts.SYSTEM + "\n" + role_prompt
 
+        # SDK 每次模型请求前重新构建指令，让主管看到共享工具预算的最新余量。
         def build_instructions(context, agent):
             """Append the live budget so the agent can plan its remaining work."""
             text = base_instructions
@@ -204,6 +221,7 @@ async def _query_role(
                 openai_client=client,
             ),
             model_settings=ModelSettings(
+                # 关闭单次回复的并行工具调用；思考模式仅在角色允许且当前没有工具时开启。
                 parallel_tool_calls=False,
                 extra_body={
                     "thinking": {
@@ -216,12 +234,14 @@ async def _query_role(
             tools=functions,
         )
         try:
+            # max_turns 限制模型交互轮次，不等同于搜索次数或工具调用总数。
             result = await Runner.run(
                 agent,
                 input=content,
                 max_turns=max_turns,
                 run_config=RunConfig(tracing_disabled=True),
             )
+        # 达到轮次上限后保留已执行结果，转为一次无工具收尾；失败则返回检查点或证据节选。
         except MaxTurnsExceeded as exc:
             if not tools or not exc.run_data:
                 raise AgentFailure(
@@ -270,6 +290,7 @@ async def _query_role(
     return text
 
 
+# 将提示词对应的角色映射为前端轨迹中的中文名称。
 def role_name(prompt: str) -> str:
     for key, label in [
         ("SUPERVISOR", "研究主管"),
@@ -289,6 +310,7 @@ def role_name(prompt: str) -> str:
     return "研究助手"
 
 
+# 组装本轮输入：历史摘要、近期原文、长期偏好、技能/附件目录及相关会话笔记。
 async def context_for(request: AgentRequest, queue: asyncio.Queue) -> str:
     history = request.history
     summary = request.summary
@@ -306,6 +328,7 @@ async def context_for(request: AgentRequest, queue: asyncio.Queue) -> str:
         keep = min(4, len(history) - 1)
         while keep > 0 and len(json.dumps(history[-keep:], ensure_ascii=False)) > budget // 3:
             keep -= 1
+        # 近期对话尽量保留原文，较早对话分批压缩；context 事件交由外层持久化摘要。
         older, history = (history[:-keep], history[-keep:]) if keep else (history, [])
         packed = json.dumps(older, ensure_ascii=False)
         batch_size = max(8000, budget // 2)
@@ -325,6 +348,7 @@ async def context_for(request: AgentRequest, queue: asyncio.Queue) -> str:
         await queue.put(
             {"type": "status", "stage": "context", "message": f"加载历史上下文笔记 {note_hint}"}
         )
+    # 这里只放技能和附件目录，正文通过 read_skill/read_document 按需读取，减少上下文占用。
     user_data = {
         "conversation_summary": summary,
         "recent_history": history,
@@ -353,10 +377,12 @@ async def context_for(request: AgentRequest, queue: asyncio.Queue) -> str:
     )
 
 
+# 一轮工作入口：先准备上下文并分流；日常问答走简短流程，研究任务交给主管自主决定步骤。
 async def _workflow(request: AgentRequest, queue: asyncio.Queue):
     if not request.settings.deepseek_api_key:
         raise AgentFailure("尚未配置 DEEPSEEK_API_KEY。请在项目 .env 中配置后重启后端。")
     request.event_queue = queue
+    # 每轮新建工具实例，来源账本、缓存、预算和产物只在本轮主管/子角色之间共享。
     tools = RunTools(request, queue)
     context = await context_for(request, queue)
     context, needs_diagram = await prepare_skills(request, tools, context, call_role)
@@ -394,6 +420,7 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
         allow_artifacts=True,
     )
     request.checkpoint = answer
+    # 主管未成功交付所需图形时再尝试补齐；图形校验失败不阻断文字回答。
     if needs_diagram:
         try:
             await ensure_diagram(request, tools, context + "\n已完成回答：\n" + answer, call_role)
@@ -404,6 +431,7 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
     await queue.put({"type": "done"})
 
 
+# 不再调用模型的兜底：输出已有来源节选并明确未核实，避免预算耗尽后仍无回复。
 def evidence_fallback(request, tools):
     rows = ["本轮问题：" + request.prompt, "以下是已取得的相关资料，尚未完成综合核实："]
     for source in list(tools.sources.values())[:8]:
@@ -421,6 +449,7 @@ def evidence_fallback(request, tools):
     return "\n\n".join(rows)
 
 
+# 对外异步生成器：后台任务生产事件，调用方逐条消费，模型工作与前端传输解耦。
 async def run_agent(request: AgentRequest) -> AsyncIterator[dict]:
     queue: asyncio.Queue = asyncio.Queue()
 
@@ -431,6 +460,7 @@ async def run_agent(request: AgentRequest) -> AsyncIterator[dict]:
             raise
         except Exception as exc:
             logger.warning("Agent failure: %s", type(exc).__name__)
+            # 有阶段结果就交付并说明未完成部分；完全没有证据时才输出错误说明。
             if request.checkpoint:
                 await queue.put(
                     {
@@ -449,6 +479,7 @@ async def run_agent(request: AgentRequest) -> AsyncIterator[dict]:
                 await queue.put({"type": "delta", "text": message})
                 await queue.put({"type": "error", "message": message})
         finally:
+            # None 是内部消费循环的结束标记，与对外的 done 事件用途不同。
             await queue.put(None)
 
     task = asyncio.create_task(run())
@@ -459,12 +490,15 @@ async def run_agent(request: AgentRequest) -> AsyncIterator[dict]:
                 break
             yield event
     finally:
+        # 调用方关闭流时取消仍在运行的任务，并等待清理，避免后台继续消耗模型请求。
         if not task.done():
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
 
 
+# 回复后的长期记忆提取：只从本轮用户输入抽取稳定信息，通过回调保存。
+# 与会话事实笔记分开；失败不应影响已交付的回答。
 async def remember_after_reply(request):
     queue = asyncio.Queue()
     request.event_queue = None
@@ -501,6 +535,7 @@ async def remember_after_reply(request):
             )
 
 
+# 回复后的会话笔记提取：从本轮问答保存结论/约束/来源，供未来问题按相关性加载。
 async def remember_context_after_reply(request, final_text: str) -> int:
     """Extract durable conversation notes and persist them to disk for selective
     loading on future turns. Failures never affect the delivered answer."""
@@ -526,6 +561,8 @@ async def remember_context_after_reply(request, final_text: str) -> int:
         items = json.loads(raw).get("items", [])
         if not isinstance(items, list):
             return 0
+        # 要求 evidence 是本轮问题或答案中的连续原文，过滤模型凭空生成的证据。
+        # 这只能验证出处，不能替代对原始论文事实的核查。
         pool = request.prompt + "\n" + final_text
         validated = []
         for item in items[:8]:

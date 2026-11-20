@@ -13,6 +13,8 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+# 会话笔记保存本会话的事实与待办；用户跨会话的长期偏好由独立的记忆模块处理。
+# 以下分别限制笔记类型、保留条数、磁盘字符数和单轮加载字符数。
 NOTE_TYPES = {"fact", "conclusion", "source", "open_question", "constraint"}
 MAX_NOTES = 300
 MAX_FILE_CHARS = 400_000
@@ -23,14 +25,17 @@ _ASCII_TERM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-.]{1,63}")
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 
 
+# workspace 由调用方提供；每个会话的笔记存为 JSONL（一行一条 JSON），不混入其他会话。
 def notes_path(workspace: Path) -> Path:
     return Path(workspace) / "context-notes.jsonl"
 
 
+# 去掉空白并统一大小写，识别文本层面的重复；这里不判断语义是否相同。
 def _fingerprint(content: str) -> str:
     return re.sub(r"\s+", "", content).casefold()
 
 
+# 读取已有笔记；跳过空行、损坏的 JSON 和无正文记录，避免单条异常影响整个会话。
 def read_notes(workspace: Path) -> list[dict]:
     path = notes_path(workspace)
     if not path.is_file():
@@ -48,9 +53,11 @@ def read_notes(workspace: Path) -> list[dict]:
     return notes
 
 
+# 返回本次通过校验并加入的数量；容量裁剪后，实际保留的新增笔记可能更少。
 def append_notes(workspace: Path, items: list[dict]) -> int:
     """Append validated notes, deduplicated by content fingerprint and capped."""
     existing = read_notes(workspace)
+    # 同时检查历史记录与本次批次，避免同一批输入重复写入。
     fingerprints = {_fingerprint(str(n.get("content", ""))) for n in existing}
     now = datetime.now(timezone.utc).isoformat()
     added = 0
@@ -75,6 +82,7 @@ def append_notes(workspace: Path, items: list[dict]) -> int:
         added += 1
     if not added:
         return 0
+    # 先按时间保留最近的条目，再从新到旧装入文件字符预算。
     existing.sort(key=lambda n: n.get("created_at", ""))
     existing = existing[-MAX_NOTES:]
     path = notes_path(workspace)
@@ -87,12 +95,15 @@ def append_notes(workspace: Path, items: list[dict]) -> int:
         if size > MAX_FILE_CHARS:
             break
         lines.append(line)
+    # 先完整写入同目录临时文件，再替换正式文件，减少写入中断留下半个文件的风险。
+    # 此处没有并发锁，同一会话的并发写入需要由调用方协调。
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
     temporary.replace(path)
     return added
 
 
+# 轻量关键词提取：英文/数字按词识别，中文取相邻双字；常见虚词不参与中文匹配。
 def _terms(text: str) -> dict[str, float]:
     """Term weights for scoring: ASCII words and CJK bigrams."""
     terms: dict[str, float] = {}
@@ -109,6 +120,7 @@ def _terms(text: str) -> dict[str, float]:
     return terms
 
 
+# 余弦相似度衡量向量方向接近程度；任一向量为零时返回 0，避免除零。
 def _cosine(left: list[float], right: list[float]) -> float:
     dot = sum(a * b for a, b in zip(left, right, strict=False))
     left_norm = math.sqrt(sum(a * a for a in left))
@@ -118,6 +130,7 @@ def _cosine(left: list[float], right: list[float]) -> float:
     return dot / (left_norm * right_norm)
 
 
+# 仅挑选与本轮问题相关的笔记；没有向量服务时仍可使用关键词分数。
 async def select_notes(settings, notes: list[dict], prompt: str, budget_chars: int) -> list[dict]:
     """Rank notes by keyword overlap with the current question; optionally combine
     embedding similarity when an embedding service is configured."""
@@ -125,6 +138,7 @@ async def select_notes(settings, notes: list[dict], prompt: str, budget_chars: i
         return []
     budget = max(0, min(budget_chars, MAX_LOADED_CHARS))
     prompt_terms = _terms(prompt)
+    # 分数来自问题关键词在笔记正文中的命中权重，并非全文搜索或语言模型判断。
     scores = [
         sum(weight for term, weight in prompt_terms.items() if term in note["content"].casefold())
         for note in notes
@@ -143,6 +157,7 @@ async def select_notes(settings, notes: list[dict], prompt: str, budget_chars: i
                 vectors = await KnowledgeStore(settings)._embed(
                     [prompt] + [str(note.get("content", ""))[:800] for note in notes]
                 )
+            # 同一批向量中，第一个是问题，其余是笔记；归一化关键词分数与向量分数各占一半。
             prompt_vector, note_vectors = vectors[0], vectors[1:]
             keyword_max = max(scores) if scores else 1.0
             scores = [
@@ -151,6 +166,7 @@ async def select_notes(settings, notes: list[dict], prompt: str, budget_chars: i
             ]
         except Exception:
             pass  # Keyword ranking remains a working fallback.
+    # 按相关性降序排列；分数相同时按时间字符串升序排列。
     ranked = sorted(
         range(len(notes)),
         key=lambda index: (-scores[index], notes[index].get("created_at", "")),
@@ -161,6 +177,7 @@ async def select_notes(settings, notes: list[dict], prompt: str, budget_chars: i
         if scores[index] <= 0:
             break
         note = notes[index]
+        # 为每条笔记预留少量元数据开销；这是字符预算估计，不是精确 token 计数。
         size = len(note["content"]) + 60
         if used + size > budget:
             continue
@@ -171,6 +188,7 @@ async def select_notes(settings, notes: list[dict], prompt: str, budget_chars: i
     return selected
 
 
+# 对运行时提供统一入口：返回选中的笔记与加载提示，不把全部历史笔记塞入提示词。
 async def load_relevant_notes(request, budget_chars: int) -> tuple[list[dict], str]:
     notes = read_notes(request.workspace)
     if not notes:

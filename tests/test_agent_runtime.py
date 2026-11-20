@@ -34,7 +34,15 @@ async def test_supervisor_decides_steps_and_answer_is_released(request_data, mon
 
     calls = []
 
-    async def fake_role(request, role_prompt, content, max_turns, tools=None, allow_artifacts=False, deny=frozenset()):
+    async def fake_role(
+        request,
+        role_prompt,
+        content,
+        max_turns,
+        tools=None,
+        allow_artifacts=False,
+        deny=frozenset(),
+    ):
         calls.append(role_prompt)
         if len(calls) == 1:
             return '{"mode":"research","skills":[],"diagram":false}'
@@ -322,8 +330,11 @@ async def test_skill_routing_loads_only_selected_resources(request_data):
     while not queue.empty():
         events.append(await queue.get())
     calls = [e for e in events if e["type"] == "step_start"]
-    assert len(calls) == 2
-    assert calls[1]["input"]["path"] == "references/experimental_design.md"
+    assert [(e["input"]["name"], e["input"].get("path")) for e in calls] == [
+        ("drawio", None),
+        ("scientific-critical-thinking", None),
+        ("scientific-critical-thinking", "references/experimental_design.md"),
+    ]
 
 
 async def test_requested_diagram_is_materialized_and_invalid_spec_repaired(request_data):
@@ -503,7 +514,13 @@ async def test_delegate_task_runs_specialist_with_scoped_tools(request_data, mon
     calls = []
 
     async def fake_call(
-        request, role_prompt, content, max_turns, tools=None, allow_artifacts=False, deny=frozenset()
+        request,
+        role_prompt,
+        content,
+        max_turns,
+        tools=None,
+        allow_artifacts=False,
+        deny=frozenset(),
     ):
         calls.append((role_prompt, max_turns, deny, tools is not None))
         return "调查结果：证据X"
@@ -571,9 +588,7 @@ async def test_delegation_failure_reports_specialist_and_exception_type(request_
 
     monkeypatch.setattr(runtime, "call_role", failing_call)
     tools = RunTools(request_data, asyncio.Queue())
-    result = await tools.invoke(
-        "delegate_task", {"task_type": "investigate", "task": "检索"}
-    )
+    result = await tools.invoke("delegate_task", {"task_type": "investigate", "task": "检索"})
     assert result["is_error"]
     text = json.loads(result["content"][0]["text"])["error"]
     assert "文献检索" in text and "RuntimeError" in text
@@ -634,7 +649,11 @@ async def test_context_notes_persist_dedupe_and_load_relevantly(request_data, tm
         append_notes(
             request_data.workspace,
             [
-                {"type": "conclusion", "content": "ECG论文的AUROC为85.78，见第8页Table 5", "evidence": "85.78"},
+                {
+                    "type": "conclusion",
+                    "content": "ECG论文的AUROC为85.78，见第8页Table 5",
+                    "evidence": "85.78",
+                },
                 {"type": "fact", "content": "周末天气话题", "evidence": "天气"},
             ],
         )
@@ -685,3 +704,38 @@ async def test_remember_context_after_reply_persists_validated_notes(
     persisted = (tmp_path / "context-notes.jsonl").read_text(encoding="utf-8")
     assert "85.78" in persisted
     assert "伪造" not in persisted
+
+
+async def test_search_reserve_requires_a_gap_and_stops_without_progress(request_data, monkeypatch):
+    request_data.settings.agent_search_call_limit = 1
+    request_data.settings.agent_search_reserve = 3
+    tools = RunTools(request_data, asyncio.Queue())
+    calls = []
+
+    async def search(query, count):
+        calls.append(query)
+        url = "https://example.org/" + ("first" if query == "first" else "second")
+        return [{"title": query, "url": url, "text": "paper"}]
+
+    async def fetch(url):
+        return {"title": "Publisher", "url": url, "text": "verified from original"}
+
+    monkeypatch.setattr(tools.provider, "search", search)
+    monkeypatch.setattr(tools.provider, "fetch", fetch)
+    first = await tools.invoke("search_web", {"query": "first"})
+    assert first == await tools.invoke("search_web", {"query": "first", "count": 5})
+    assert (await tools.invoke("search_web", {"query": "second"}))["is_error"]
+    assert not (await tools.invoke("search_web", {"query": "second", "evidence_gap": "venue"}))[
+        "is_error"
+    ]
+    assert (await tools.invoke("search_web", {"query": "third", "evidence_gap": "venue"}))[
+        "is_error"
+    ]
+    assert not (await tools.invoke("search_web", {"query": "third", "evidence_gap": "dataset"}))[
+        "is_error"
+    ]
+    assert (await tools.invoke("search_web", {"query": "fourth", "evidence_gap": "year"}))[
+        "is_error"
+    ]
+    assert not (await tools.invoke("fetch_page", {"url": "https://example.org/second"}))["is_error"]
+    assert calls == ["first", "second", "third"]

@@ -39,12 +39,18 @@ async def prepare_skills(request, tools, context, call_role):
             selections = []
     except (ValueError, AttributeError):
         selections, needs_diagram = [], False
-    selected = {s["name"]: s for s in request.skills if not s.get("builtin")}
+    if needs_diagram:
+        request.general_task = False
+    selected = {
+        s["name"]: s
+        for s in request.skills
+        if not s.get("builtin") or (needs_diagram and s["name"] == "drawio")
+    }
     for choice in selections[:5]:
         if not isinstance(choice, dict):
             continue
         skill = next((s for s in request.skills if s["name"] == choice.get("name")), None)
-        if skill:
+        if skill and (skill["name"] != "drawio" or needs_diagram):
             selected[skill["name"]] = skill
     for skill in selected.values():
         entry = await tools.invoke("read_skill", {"name": skill["name"]})
@@ -63,6 +69,11 @@ async def prepare_skills(request, tools, context, call_role):
                 context += "\n相关技能资源（参考数据）：\n" + json.dumps(
                     resource, ensure_ascii=False
                 )
+    if "drawio" in selected and needs_diagram:
+        context += (
+            "\n本项目绘图使用 create_diagram 的结构化参数，由运行时生成 SVG 和可用的 draw.io 附件。"
+            "上游技能的布局和连线建议可参考。CLI、脚本与原始 XML 提交方式未注册。"
+        )
     return context, needs_diagram
 
 

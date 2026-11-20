@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     agent_timeout_seconds: int = 600
     agent_max_turns: int = 30
     agent_search_call_limit: int = Field(default=6, ge=1, le=100)
+    agent_search_reserve: int = Field(default=5, ge=0, le=20)
+    agent_temperature: float = Field(default=0.0, ge=0, le=2)
     agent_tool_call_limit: int = Field(default=90, ge=10, le=2000)
     agent_delegation_limit: int = Field(default=6, ge=0, le=50)
     read_window_chars: int = Field(default=18000, ge=1000, le=100000)

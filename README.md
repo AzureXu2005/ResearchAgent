@@ -6,8 +6,8 @@
 服务器部署说明与可复用配置见 [部署指南](docs/deployment.md)、`deploy/nginx.conf`、
 `deploy/research-agent.service`。支持 Git 发布、Nginx 按 IP 反向代理；当前仍只运行一个 API worker。
 
-2026-11-15 更新：上传原件支持 OSS 私有存储（本地保留处理缓存），技能保留完整原始 MD/ZIP。
-内置技能明确标记为本项目中文适配版，不是上游原文；用户技能按原文与目录读取。
+2026-11-15 更新：配置 OSS 后，新上传的文档和技能原件仅保存到私有 OSS。解析与下载直接读取对象，数据库仍存放索引所需的提取文本及元数据。
+内置技能使用固定版本的上游原版；用户技能按原文与目录读取。
 绘图始终交付 SVG，配置官方自托管 draw.io MCP 时附带可编辑 .drawio，页面预览并可在编辑器导出 SVG。
 回答完成后执行后台记忆提取和语义去重，保留人工记录，删除前保存 `data/memory-audit/` 审计副本。
 后台任务目前随 API 进程运行，重启可能中断整理，下一轮回复会重新检查；多实例需外部队列。
@@ -66,7 +66,9 @@ npm run dev
 | `EMBEDDING_BATCH_SIZE` | 每批嵌入条数，默认 10；兼容常见服务的批量限制 |
 | `AGENT_TIMEOUT_SECONDS` | 检索软预算，默认 600 秒；达到后停止新检索并收尾，等待用户回答不占预算 |
 | `AGENT_MAX_TURNS` | 研究主管每轮任务的模型轮次预算，默认 30 |
-| `AGENT_SEARCH_CALL_LIMIT` | 每轮网络搜索次数上限，默认 6 |
+| `AGENT_SEARCH_CALL_LIMIT` | 每轮基础网络搜索次数，默认 6 |
+| `AGENT_SEARCH_RESERVE` | 研究任务的额外搜索上限，默认 4，需要上一轮新增来源及未解决的证据缺口 |
+| `AGENT_TEMPERATURE` | 非思考模式采样温度，默认 0；准备与检索更稳定，但实时来源与模型输出仍可能变化 |
 | `AGENT_TOOL_CALL_LIMIT` | 每轮工具调用总次数上限，默认 90 |
 | `AGENT_DELEGATION_LIMIT` | 每轮委派子智能体的次数上限，默认 6 |
 | `READ_WINDOW_CHARS` | `read_document` 单次读取的字符窗口，默认 18000 |
@@ -83,9 +85,8 @@ npm run dev
    下一轮可重新选择。页面中的「我的知识库」支持批量上传，处理完成后可自动检索。
 3. 「我的 Skills」支持 Markdown 和 ZIP 技能包（单包 5 MB），ZIP 中有唯一 `SKILL.md` 入口，
    可带 `references/` 等参考文件。先读取名称、说明和目录，按任务读取入口与相关文件，长文本分页读取。
-   自定义技能可在提问前选择；所有用户自带文献综述、科学批判性思考两个技能，由任务自动选择。
-   两者适配自 [K-Dense scientific-agent-skills](https://github.com/K-Dense-AI/scientific-agent-skills)，
-   来源与 MIT 许可保存在 `research_agent/builtin_skills/`。示例见 `examples/skills/literature-review/SKILL.md`。
+   自定义技能可在提问前选择；文献综述、科学批判性思考和 draw.io 内置技能按任务自动选择。
+   上游版本、文件校验值与许可保存在 `research_agent/builtin_skills/`。
 4. 「长期记忆」支持新增、编辑、删除，标记自动或手动来源。Agent 从用户本轮明确表达中提取长期偏好、
    项目和方向，核对原话证据并去重；不会将论文内容当成用户信息。自动记忆失败不影响研究回复。
 5. 若缺少关键对象或存在无法自行消解的实质歧义，Agent 会提出必要问题，给出 2–3 个候选项，
@@ -206,3 +207,8 @@ npm run build
 - `AGENT_TIMEOUT_SECONDS` 现在是停止扩展检索的软预算，不取消整轮任务；单次模型HTTP超时60秒、不自动重试；检索单次20秒、最多重试1次。总耗时仍受服务响应、附件阅读和用户交互影响。
 - 轮次耗尽仅做一次无工具收尾，不再递归压缩全部调用记录；后续失败会交付已有草稿或明确标注的阶段结果。复核不发起搜索，由主管自查或委托独立复核完成。
 - 两个内置技能使用上游原版，固定版本及校验值见 `research_agent/builtin_skills/upstream.json`。右栏取消勾选可禁止本轮自动启用；API字段为 `disabled_builtin_skill_ids`。
+
+
+启用 OSS 后，旧本地原件可先用 `python -m scripts.sync_originals --apply` 同步，再用 `python -m scripts.sync_originals --prune-verified` 清理。清理只删除与云端逐字节一致的本地副本，远端缺失或内容不同的文件会保留。未配置 OSS 时，本地开发仍可使用磁盘存储。
+
+绘图任务自动读取内置的 draw.io 官方技能（可在研究侧栏关闭）。模型设计节点、分支、连接和标签，程序校验结构并生成 SVG。配置 draw.io MCP 后还会提供可编辑的 draw.io 文件。

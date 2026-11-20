@@ -98,7 +98,7 @@ export default function App() {
     catch (err) { setError(errorMessage(err)); }
   }
 
-  if (initializing) return <div className="boot"><span className="brand-mark">R</span><LoaderCircle className="spin" size={22} /><p>正在打开研究空间…</p></div>;
+  if (initializing) return <div className="boot"><img className="brand-mark" src="/brand.png" alt="" /><LoaderCircle className="spin" size={22} /><p>正在打开研究空间…</p></div>;
   if (initialError) return <div className="boot"><AlertCircle size={30} /><p>{initialError}</p><button className="primary" onClick={() => void initialize()}>重新连接</button></div>;
   if (!user) return <Auth onLogin={setUser} />;
   return <div className="app-shell">

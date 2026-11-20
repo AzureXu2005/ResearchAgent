@@ -2,12 +2,13 @@
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
@@ -33,6 +34,7 @@ from research_agent.retrieval import KnowledgeStore
 from research_agent.skills import MAX_PACKAGE_BYTES, builtin_skills, parse_package
 from research_agent.storage import FileStore, StorageError
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["workspace"])
 
 
@@ -451,7 +453,6 @@ async def upload_documents(
                 raise HTTPException(413, f"文件不能为空且不得超过 {settings.max_upload_mb} MB")
             document_id = new_id()
             folder = settings.data_dir.resolve() / "uploads" / user.id
-            folder.mkdir(parents=True, exist_ok=True)
             path = folder / (document_id + Path(name).suffix.lower())
             saved_paths.append(path)
             await asyncio.to_thread(FileStore(settings).put, path, data)
@@ -469,12 +470,10 @@ async def upload_documents(
     except BaseException as exc:
         db.rollback()
         for path in saved_paths:
-            if path.is_file():
-                try:
-                    await asyncio.to_thread(FileStore(settings).delete, path)
-                except Exception:
-                    # Keep the cache for reconciliation if remote cleanup is unavailable.
-                    pass
+            try:
+                await asyncio.to_thread(FileStore(settings).delete, path)
+            except (OSError, StorageError):
+                logger.warning("Upload rollback could not delete original: %s", path.name)
         if isinstance(exc, StorageError):
             raise HTTPException(503, str(exc)) from None
         raise
@@ -510,10 +509,22 @@ def download_document(
     db: Session = Depends(database),
 ):
     doc = owned(db, Document, document_id, user.id)
-    FileStore(request.app.state.settings).ensure_local(Path(doc.path))
-    if not Path(doc.path).is_file():
-        raise HTTPException(404, "原始文件不存在")
-    return FileResponse(doc.path, filename=doc.name, media_type="application/octet-stream")
+    try:
+        return original_download(FileStore(request.app.state.settings), Path(doc.path), doc.name)
+    except FileNotFoundError:
+        raise HTTPException(404, "原始文件不存在") from None
+
+
+def original_download(store: FileStore, path: Path, name: str) -> Response:
+    try:
+        data = store.read(path)
+    except StorageError as exc:
+        raise HTTPException(503, str(exc)) from None
+    return Response(
+        data,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='')}"},
+    )
 
 
 @router.delete("/documents/{document_id}")
@@ -538,7 +549,12 @@ async def delete_document(
             doc.status, doc.error = "failed", "远程索引删除失败，请检查 Qdrant 配置后重试删除。"
             db.commit()
             raise HTTPException(503, doc.error) from None
-    await asyncio.to_thread(FileStore(settings).delete, Path(doc.path))
+    try:
+        await asyncio.to_thread(FileStore(settings).delete, Path(doc.path))
+    except (StorageError, OSError):
+        doc.status, doc.error = "failed", "原始文件删除失败，请稍后重试。"
+        db.commit()
+        raise HTTPException(503, doc.error) from None
     db.delete(doc)
     db.commit()
     return {"ok": True}
@@ -583,20 +599,27 @@ async def upload_skill(
     db.flush()
     # Keep the original package, including binary resources and upstream metadata.
     archive_folder = request.app.state.settings.data_dir.resolve() / "skills" / user.id
-    archive_folder.mkdir(parents=True, exist_ok=True)
     archive_path = archive_folder / (row.id + Path(file.filename or "SKILL.md").suffix.lower())
     try:
         await asyncio.to_thread(FileStore(request.app.state.settings).put, archive_path, data)
     except StorageError as exc:
         db.rollback()
         raise HTTPException(503, str(exc)) from None
-    db.add_all(
-        [
-            SkillResource(skill_id=row.id, path=path, **resource)
-            for path, resource in parsed["files"].items()
-        ]
-    )
-    db.commit()
+    try:
+        db.add_all(
+            [
+                SkillResource(skill_id=row.id, path=path, **resource)
+                for path, resource in parsed["files"].items()
+            ]
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        try:
+            await asyncio.to_thread(FileStore(request.app.state.settings).delete, archive_path)
+        except (OSError, StorageError):
+            logger.warning("Skill rollback could not delete original: %s", archive_path.name)
+        raise
     return public(row, "id name description created_at")
 
 
@@ -611,7 +634,10 @@ def delete_skill(
     folder = request.app.state.settings.data_dir / "skills" / user.id
     for suffix in (".md", ".zip"):
         path = folder / (row.id + suffix)
-        FileStore(request.app.state.settings).delete(path)
+        try:
+            FileStore(request.app.state.settings).delete(path)
+        except (OSError, StorageError):
+            raise HTTPException(503, "技能原件删除失败，请稍后重试。") from None
     db.execute(delete(SkillResource).where(SkillResource.skill_id == skill_id))
     db.delete(row)
     db.commit()
@@ -630,10 +656,10 @@ def download_skill(
     store = FileStore(request.app.state.settings)
     for suffix in (".zip", ".md"):
         path = folder / (row.id + suffix)
-        if not path.is_file() and store.bucket and store.bucket.object_exists(store.key(path)):
-            store.ensure_local(path)
-        if path.is_file():
-            return FileResponse(path, filename=row.name + suffix)
+        try:
+            return original_download(store, path, row.name + suffix)
+        except FileNotFoundError:
+            continue
     raise HTTPException(404, "旧技能未保留原始包，请重新上传以保留完整原件。")
 
 

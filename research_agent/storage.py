@@ -1,4 +1,4 @@
-"""Private OSS originals with a local processing cache; keys are tenant-scoped paths."""
+"""Private upload originals stored in OSS when configured."""
 
 from pathlib import Path
 
@@ -22,7 +22,10 @@ class FileStore:
             session.session.trust_env = False
             self.bucket = oss2.Bucket(
                 oss2.Auth(settings.oss_access_key_id, settings.oss_access_key_secret),
-                endpoint, settings.oss_bucket, session=session, connect_timeout=30,
+                endpoint,
+                settings.oss_bucket,
+                session=session,
+                connect_timeout=30,
             )
 
     def key(self, path: Path) -> str:
@@ -37,20 +40,33 @@ class FileStore:
             try:
                 self.bucket.put_object(key, data, headers={"x-oss-object-acl": "private"})
             except Exception:
-                raise StorageError("OSS 上传失败，请检查 bucket 权限和网络；文件尚未保存。") from None
+                raise StorageError(
+                    "OSS 上传失败，请检查 bucket 权限和网络；文件尚未保存。"
+                ) from None
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
 
-    def ensure_local(self, path: Path) -> Path:
+    def read(self, path: Path) -> bytes:
         key = self.key(path)
-        if not path.is_file() and self.bucket:
-            data = self.bucket.get_object(key).read()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-        return path
+        if self.bucket:
+            from oss2.exceptions import NoSuchKey
+
+            try:
+                with self.bucket.get_object(key) as remote:
+                    return remote.read()
+            except NoSuchKey:
+                # 兼容尚未迁移的旧原件，读取过程中不会新建本地副本。
+                pass
+            except Exception:
+                raise StorageError("OSS 读取失败，请检查 bucket 权限和网络。") from None
+        return path.read_bytes()
 
     def delete(self, path: Path):
         key = self.key(path)
         if self.bucket:
-            self.bucket.delete_object(key)
+            try:
+                self.bucket.delete_object(key)
+            except Exception:
+                raise StorageError("OSS 删除失败，请稍后重试。") from None
         path.unlink(missing_ok=True)

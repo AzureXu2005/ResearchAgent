@@ -6,7 +6,7 @@ from research_agent.config import Settings
 from research_agent.storage import FileStore
 
 
-def test_private_object_keys_and_cache_restore(tmp_path):
+def test_private_object_reads_and_writes_do_not_create_local_copies(tmp_path):
     store = FileStore(Settings(_env_file=None, data_dir=tmp_path, oss_prefix="researchagent"))
     objects = {}
 
@@ -17,6 +17,7 @@ def test_private_object_keys_and_cache_restore(tmp_path):
 
         def get_object(self, key):
             import io
+
             return io.BytesIO(objects[key])
 
         def delete_object(self, key):
@@ -26,8 +27,9 @@ def test_private_object_keys_and_cache_restore(tmp_path):
     path = tmp_path / "skills" / "user-a" / "package.zip"
     store.put(path, b"original")
     assert list(objects) == ["researchagent/skills/user-a/package.zip"]
-    path.unlink()
-    assert store.ensure_local(path).read_bytes() == b"original"
+    assert not path.exists()
+    assert store.read(path) == b"original"
+    assert not path.exists()
     store.delete(path)
     assert not objects and not path.exists()
     with pytest.raises(ValueError):

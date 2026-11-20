@@ -1,6 +1,7 @@
 """Validate user-provided instruction skills; never load executable user plugins."""
 
 import io
+import json
 import re
 import stat
 import zipfile
@@ -13,7 +14,7 @@ MAX_SKILL_BYTES = 64 * 1024
 MAX_PACKAGE_BYTES = 5 * 1024 * 1024
 
 
-def parse_skill(data: bytes, filename: str) -> dict[str, str]:
+def parse_skill(data: bytes, filename: str, *, description_limit: int = 500) -> dict[str, str]:
     if PurePosixPath(filename.replace("\\", "/")).suffix.lower() != ".md":
         raise ValueError("Skill 仅支持 Markdown 文件（例如 SKILL.md），不接受 ZIP 或脚本。")
     if not data or len(data) > MAX_SKILL_BYTES:
@@ -41,8 +42,8 @@ def parse_skill(data: bytes, filename: str) -> dict[str, str]:
         or len(name) > 64
     ):
         raise ValueError("Skill name 使用小写英文字母、数字和连字符，最长 64 字符。")
-    if not isinstance(description, str) or not 1 <= len(description.strip()) <= 500:
-        raise ValueError("Skill description 必须是 1–500 字符的说明。")
+    if not isinstance(description, str) or not 1 <= len(description.strip()) <= description_limit:
+        raise ValueError(f"Skill description 必须是 1–{description_limit} 字符的说明。")
     content = match.group(2).strip()
     if not content:
         raise ValueError("Skill 正文不能为空。")
@@ -108,10 +109,15 @@ def parse_package(data: bytes, filename: str) -> dict:
 @lru_cache
 def builtin_skills() -> list[dict]:
     skills = []
-    for folder in sorted((Path(__file__).parent / "builtin_skills").iterdir()):
+    root = Path(__file__).parent / "builtin_skills"
+    scientific = json.loads((root / "upstream.json").read_text(encoding="utf-8"))
+    drawio = json.loads((root / "drawio-upstream.json").read_text(encoding="utf-8"))
+    for folder in sorted(root.iterdir()):
         if not folder.is_dir():
             continue
-        skill = parse_skill((folder / "SKILL.md").read_bytes(), "SKILL.md")
+        skill = parse_skill((folder / "SKILL.md").read_bytes(), "SKILL.md", description_limit=1024)
+        upstream = drawio if skill["name"] == "drawio" else scientific
+        upstream_path = upstream.get("path", f"skills/{skill['name']}")
         files = {}
         for resource in folder.rglob("*"):
             if not resource.is_file() or resource.name == "SKILL.md":
@@ -127,8 +133,7 @@ def builtin_skills() -> list[dict]:
                 **skill,
                 "id": "builtin:" + skill["name"],
                 "builtin": True,
-                "source_url": "https://github.com/K-Dense-AI/scientific-agent-skills/tree/main/skills/"
-                + skill["name"],
+                "source_url": f"https://github.com/{upstream['repository']}/tree/{upstream['commit']}/{upstream_path}",
                 "files": files,
             }
         )

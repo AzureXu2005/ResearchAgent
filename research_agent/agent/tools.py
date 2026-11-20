@@ -9,11 +9,15 @@ from uuid import uuid4
 
 from agents import FunctionTool
 
-from research_agent.diagrams import DIAGRAM_SCHEMA, render_diagram
+from research_agent.diagrams import DIAGRAM_SCHEMA, layout_diagram, render_svg
+from research_agent.diagrams import render_diagram as render_diagram
 from research_agent.providers.search import ProviderError, SearchProvider
 
 # 调用链：definitions 声明工具 → functions 注册到 SDK → handler 校验 → invoke 管理 → dispatch 执行。
 logger = logging.getLogger(__name__)
+
+
+SEARCH_TOOLS = {"search_web", "search_arxiv", "search_tavily"}
 
 
 # 一轮请求的工具容器；主管与子 Agent 共享实例，因此共享预算、证据和产物。
@@ -28,6 +32,8 @@ class RunTools:
         # 调用总数、搜索数、委派数分别计数；附件阅读数用于提醒先读用户已提供的资料。
         self.calls = 0
         self.search_calls = 0
+        self._reserve_gaps: set[str] = set()
+        self._last_search_found_new = False
         self.delegations = 0
         self.document_reads = 0
         # 相同工具名和参数的网络结果在本轮复用；arXiv 锁控制请求间隔。
@@ -56,6 +62,30 @@ class RunTools:
             ensure_ascii=False,
         )
 
+    @property
+    def search_reserve_left(self) -> int:
+        if self.request.general_task or self.request.stop_research:
+            return 0
+        return max(0, self.request.settings.agent_search_reserve - len(self._reserve_gaps))
+
+    def _consume_search_budget(self, values: dict):
+        limit = self.request.settings.agent_search_call_limit
+        if self.search_calls >= limit:
+            gap = " ".join(values.get("evidence_gap", "").casefold().split())
+            if (
+                not self.search_reserve_left
+                or not self._last_search_found_new
+                or not gap
+                or gap in self._reserve_gaps
+            ):
+                raise ValueError(
+                    f"已完成{self.search_calls}次搜索。仅在上一轮有新增来源且还存在新的具体证据缺口时"
+                    "可用 evidence_gap 申请备用搜索；否则核实已找到的网页或根据现有证据收尾。"
+                )
+            self._reserve_gaps.add(gap)
+        self.search_calls += 1
+        self._last_search_found_new = False
+
     # 统一调用边界：轨迹、预算、缓存、错误转换都在这里处理，具体业务交给 dispatch。
     async def invoke(self, name: str, values: dict) -> dict:
         # 缓存命中和失败尝试也计入工具总调用数；只有实际尝试搜索才增加搜索计数。
@@ -78,9 +108,17 @@ class RunTools:
         try:
             if self.calls > self.request.settings.agent_tool_call_limit:
                 raise ValueError("本轮工具调用已达上限，请使用已有证据完成并注明缺口。")
-            network = name in {"search_web", "search_arxiv", "search_tavily", "fetch_page"}
-            # 参数排序后序列化，使仅键顺序不同的调用也能命中同一缓存。
-            key = (name, json.dumps(values, sort_keys=True, ensure_ascii=False))
+            search = name in SEARCH_TOOLS
+            network = search or name == "fetch_page"
+            cache_args = values
+            if search:
+                cache_args = {
+                    "query": values["query"].strip(),
+                    "count": values.get("count", 5),
+                }
+            elif name == "fetch_page":
+                cache_args = {"url": values["url"], "offset": values.get("offset", 0)}
+            key = (name, json.dumps(cache_args, sort_keys=True, ensure_ascii=False))
             if key in self.cache:
                 payload = self.cache[key]
             else:
@@ -89,14 +127,12 @@ class RunTools:
                     raise ValueError(
                         "检索已结束。不要再调用检索工具，请立即依据已有证据回答本轮问题并标明缺口。"
                     )
-                if name.startswith("search_") and name != "search_knowledge":
-                    self.search_calls += 1
-                    if self.search_calls > self.request.settings.agent_search_call_limit:
-                        self.request.stop_research = True
-                        raise ValueError(
-                            f"已完成{self.request.settings.agent_search_call_limit}次搜索，请停止扩展，按已有证据回答。"
-                        )
+                if search:
+                    self._consume_search_budget(values)
+                before = len(self.sources)
                 payload = await self.dispatch(name, values)
+                if search:
+                    self._last_search_found_new = len(self.sources) > before
                 if network:
                     self.cache[key] = payload
                 # 每次取得来源后更新纯文本检查点，后续模型失败也能向用户交付已有资料。
@@ -271,7 +307,7 @@ class RunTools:
             # The SVG artifact is always delivered; the editable draw.io file is an
             # optional enhancement and its failure must not block the diagram.
             try:
-                content = render_diagram(
+                diagram = layout_diagram(
                     args["title"], args["nodes"], args.get("edges", []), args.get("description", "")
                 )
             except (ValueError, TypeError) as exc:
@@ -279,18 +315,20 @@ class RunTools:
             name = args.get("name", "model-diagram.svg")
             if not name.endswith(".svg") or len(name) > 100 or "/" in name or "\\" in name:
                 raise ValueError("图文件名必须是不含路径的 .svg 名称。")
-            result = {"svg": await self.artifact(name, "image/svg+xml", content)}
+            result = {"svg": await self.artifact(name, "image/svg+xml", render_svg(diagram))}
             if self.request.settings.drawio_mcp_entry:
                 try:
                     from research_agent.drawio import create_drawio
 
-                    drawio = await create_drawio(self.request.settings, args)
+                    drawio = await create_drawio(self.request.settings, args, diagram=diagram)
                     filename = PurePath(name).stem + ".drawio"
                     result["drawio"] = await self.artifact(
                         filename, "application/vnd.jgraph.mxfile", drawio
                     )
                 except Exception as exc:
-                    result["drawio_note"] = f"draw.io MCP 不可用（{type(exc).__name__}），已交付 SVG 版本。"
+                    result["drawio_note"] = (
+                        f"draw.io MCP 不可用（{type(exc).__name__}），已交付 SVG 版本。"
+                    )
             return result
         # 产物只允许白名单文本后缀和不含路径的文件名；这里不执行生成的代码。
         if name == "create_file":
@@ -312,11 +350,7 @@ class RunTools:
     def _notice_if_documents_unread(self, payload):
         """Once per run, remind the agent that attached documents may already answer
         the question before it spends search budget."""
-        if (
-            self.request.documents
-            and self.document_reads == 0
-            and not self._search_notice_sent
-        ):
+        if self.request.documents and self.document_reads == 0 and not self._search_notice_sent:
             self._search_notice_sent = True
             return {
                 "notice": (
@@ -538,7 +572,7 @@ class RunTools:
                 [
                     (
                         "create_diagram",
-                        "生成模型架构图：始终交付SVG附件；配置了draw.io MCP时额外交付可编辑.drawio。stage为阶段列，lane为分支行；边标注数据，训练反馈用dashed。禁止在回答正文粘贴SVG源码。",
+                        "生成模型架构图：始终交付SVG附件；配置了draw.io MCP时额外交付可编辑.drawio。stage为阶段列，lane为分支行；默认绘制 5–9 个核心节点，同阶段公用同一 group，type 区分输入、处理、融合、损失和输出。把公式、指标和细碎步骤留在正文；只给有助理解的边标注。训练反馈用dashed。禁止在回答正文粘贴SVG源码。",
                         DIAGRAM_SCHEMA,
                     ),
                     (
@@ -558,6 +592,11 @@ class RunTools:
                             "description": "与当前问题直接相关的搜索式；arXiv支持字段语法。",
                             "minLength": 1,
                             "maxLength": 128 if name == "search_web" else 400,
+                        },
+                        "evidence_gap": {
+                            "type": "string",
+                            "maxLength": 240,
+                            "description": "基础次数用完后才填写。说明仍缺哪项证据以及这次查询如何补足。不重复已用缺口。",
                         },
                         "count": {
                             "type": "integer",
@@ -636,7 +675,6 @@ class RunTools:
     def functions(self, allow_artifacts: bool = True) -> list[FunctionTool]:
         registered = []
         for name, description, schema in self.definitions(allow_artifacts):
-
             # tool_name=name 用默认参数捕获当前工具名，避免循环闭包全部指向最后一个工具。
             async def handler(context, arguments: str, tool_name=name):
                 values = json.loads(arguments)

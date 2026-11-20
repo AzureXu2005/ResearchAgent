@@ -59,7 +59,11 @@ def test_builtin_references_resolve_without_loading_all_contents():
 
     from research_agent.skills import builtin_skills, read_skill_resource
 
-    assert len(builtin_skills()) == 2
+    assert {skill["name"] for skill in builtin_skills()} == {
+        "drawio",
+        "literature-review",
+        "scientific-critical-thinking",
+    }
     for skill in builtin_skills():
         entry = read_skill_resource(skill)
         for target in re.findall(r"\]\((references/[^)]+)\)", entry["untrusted_instructions"]):

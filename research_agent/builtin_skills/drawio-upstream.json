@@ -1,0 +1,11 @@
+{
+  "repository": "jgraph/drawio-mcp",
+  "commit": "a7d1ead5397200659239269a6fe9ae431cbfe27d",
+  "path": "plugins/codex/drawio/skills/drawio",
+  "files": {
+    "LICENSE.md": "006e61a1b8c97620d75ceacc283de7a363d78da7da9a5b92203324c40feb7232",
+    "SKILL.md": "e6879f814b7557a9e7df930ed2516352fd5d5c9cc3a2b08080957f49cd426088",
+    "scripts/find-shapes.js": "374010b6c82387c552dd9ce0207d784b0229015d96e2bef1856bb3745a943944",
+    "scripts/mermaid-to-drawio.js": "eedf10404ffbb0f8b8feeb88b329866062479be723abbc59deba5aee1b4e5e6e"
+  }
+}

@@ -316,7 +316,7 @@ def test_zip_skill_is_owned_and_available_to_selected_run(client, app):
     async def capture(request):
         skill = next(s for s in request.skills if s["name"] == "zip-review")
         assert skill["files"]["references/method.md"]["content"] == "Check independent test data"
-        assert sum(bool(s.get("builtin")) for s in request.skills) == 2
+        assert sum(bool(s.get("builtin")) for s in request.skills) == 3
         yield {"type": "delta", "text": "ok"}
 
     app.state.jobs.runner = capture
@@ -434,4 +434,4 @@ def test_run_excludes_disabled_builtin_skills(client, app):
         if seen:
             break
         time.sleep(0.02)
-    assert seen == ["scientific-critical-thinking"]
+    assert seen == ["drawio", "scientific-critical-thinking"]

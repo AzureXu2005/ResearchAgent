@@ -373,8 +373,7 @@ class JobManager:
                 else:
                     from research_agent.storage import FileStore
 
-                    await asyncio.to_thread(FileStore(self.settings).ensure_local, Path(path))
-                    data = await asyncio.to_thread(Path(path).read_bytes)
+                    data = await asyncio.to_thread(FileStore(self.settings).read, Path(path))
                     pages = await asyncio.to_thread(extract_document, data, name)
                 chunks = await asyncio.to_thread(chunk_pages, pages)
                 with self.sessions() as db:

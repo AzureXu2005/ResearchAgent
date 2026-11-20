@@ -46,7 +46,13 @@ trace_provider.set_disabled(True)
 set_trace_provider(trace_provider)
 
 # Roles allowed to use DeepSeek's thinking mode: they run without tools.
-THINKING_ROLES = {prompts.DIAGRAM, prompts.DEEP_ANALYSIS, prompts.SYNTHESIZER, prompts.REVIEWER, prompts.SUPERVISOR}
+THINKING_ROLES = {
+    prompts.DIAGRAM,
+    prompts.DEEP_ANALYSIS,
+    prompts.SYNTHESIZER,
+    prompts.REVIEWER,
+    prompts.SUPERVISOR,
+}
 
 
 # 一轮请求的共享状态：身份、问题、资料、配置与回调由调用方注入，主管和子 Agent 共用。
@@ -199,7 +205,12 @@ async def _query_role(
         def build_instructions(context, agent):
             """Append the live budget so the agent can plan its remaining work."""
             text = base_instructions
-            if tools and role_prompt in {prompts.SUPERVISOR, prompts.GENERAL}:
+            if tools and role_prompt in {
+                prompts.SUPERVISOR,
+                prompts.GENERAL,
+                prompts.INVESTIGATOR,
+                prompts.DEEP_ANALYSIS,
+            }:
                 used = int(getattr(context.usage, "requests", 0) or 0)
                 remaining = max(0, max_turns - used)
                 searches_left = max(
@@ -208,11 +219,19 @@ async def _query_role(
                 tool_left = max(0, request.settings.agent_tool_call_limit - tools.calls)
                 text += (
                     f"\n[本轮预算] 剩余模型轮次：{remaining}；剩余搜索次数：{searches_left}；"
-                    f"剩余工具调用次数：{tool_left}。据此规划：预算充足时先读关键证据再扩展；"
+                    f"剩余工具调用次数：{tool_left}。"
+                    + (
+                        f"研究备用搜索：最多再用 {tools.search_reserve_left} 次，"
+                        "只为尚未解决的具体证据缺口填写 evidence_gap；"
+                        if tools.search_reserve_left
+                        else ""
+                    )
+                    + "预算充足时先读关键证据再扩展；"
                     "剩余轮次不超过2时立即输出最终答案并标注未核实项；不要为了用完预算而搜索。"
                 )
             return text
 
+        thinking = not functions and role_prompt in THINKING_ROLES
         agent = Agent(
             name=role_name(role_prompt),
             instructions=build_instructions,
@@ -223,13 +242,9 @@ async def _query_role(
             model_settings=ModelSettings(
                 # 关闭单次回复的并行工具调用；思考模式仅在角色允许且当前没有工具时开启。
                 parallel_tool_calls=False,
-                extra_body={
-                    "thinking": {
-                        "type": "enabled"
-                        if not functions and role_prompt in THINKING_ROLES
-                        else "disabled"
-                    }
-                },
+                # DeepSeek 思考模式不使用 temperature，普通模式使用低采样温度。
+                temperature=None if thinking else request.settings.agent_temperature,
+                extra_body={"thinking": {"type": "enabled" if thinking else "disabled"}},
             ),
             tools=functions,
         )
@@ -401,7 +416,7 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
     if needs_diagram:
         context += (
             "\n本轮任务要求：用户要求绘制模型架构图。请先完整读取论文中与模型结构相关的章节"
-            "（模块组成、输入输出、数据流与训练反馈），再用 create_diagram 生成 SVG 附件；"
+            "（模块组成、输入输出、数据流与训练反馈），再用 create_diagram 给出核心结构图。默认 5–9 个模块，合并中间态，具体公式和指标放正文。"
             "正文只写附件名与要点，禁止粘贴 SVG 或 JSON 源码。"
         )
     await queue.put(
@@ -551,13 +566,7 @@ async def remember_context_after_reply(request, final_text: str) -> int:
                 + final_text[-12000:],
                 2,
             )
-        raw = (
-            raw.strip()
-            .removeprefix("```json")
-            .removeprefix("```")
-            .removesuffix("```")
-            .strip()
-        )
+        raw = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         items = json.loads(raw).get("items", [])
         if not isinstance(items, list):
             return 0

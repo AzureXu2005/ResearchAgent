@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { ArrowRight, BookOpen, LoaderCircle } from 'lucide-react';
+import { ArrowRight, LoaderCircle } from 'lucide-react';
 import { errorMessage, post } from '../api';
 import type { User } from '../types';
 
@@ -23,11 +23,11 @@ export default function Auth({ onLogin }: { onLogin: (user: User) => void }) {
   return <main className="auth-layout">
     <section className="auth-story">
       <div className="brand"><img className="brand-mark" src="/brand.png" alt="ResearchAgent 徽章" /><span>ResearchAgent</span></div>
-      <div className="auth-intro"><BookOpen size={68} strokeWidth={1.4} />
+      <div className="auth-intro">
         <h1>让每一个问题，<br />都得到深入探索。</h1>
         <p>从文献检索到独立思考，<br />建立属于你的研究工作空间。</p>
       </div>
-      <span className="auth-footnote">你的文档、知识与研究，始终归属于你。</span>
+      <img className="auth-art" src="/research-optics.webp" alt="" width={1120} height={560} />
     </section>
     <section className="auth-form-area">
       <form className="auth-form" onSubmit={submit}>

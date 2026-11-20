@@ -2,3 +2,4 @@
 # Preserve upstream skill bytes for provenance verification.
 research_agent/builtin_skills/literature-review/** -text
 research_agent/builtin_skills/scientific-critical-thinking/** -text
+research_agent/builtin_skills/drawio/** -text

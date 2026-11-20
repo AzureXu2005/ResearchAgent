@@ -121,6 +121,6 @@ RAM 最小策略资源为 `acs:oss:*:*:research-agent2/researchagent/*`，操作
 `oss:GetObject`、`oss:PutObject`、`oss:DeleteObject`、`oss:PutObjectAcl`。
 2026-11-15 首次返回 403；用户修正 RAM 权限后，私有上传、缓存回源、下载和测试对象删除均通过。
 提供的 literature-mining ZIP 已验证本地原件、API 下载、OSS 对象三者字节完全一致。
-经用户明确授权，已有 4 份 PDF 已同步并校验，本地原件保留。可用 `python scripts/sync_originals.py`
-预览数量，加 `--apply` 执行后续迁移；不同内容不会覆盖。原来的技能正文仍在数据库中，未保留的原始 ZIP
-不能无损恢复，需要重新上传。数据库和本地缓存仍需备份，OSS 并不替代数据库。
+配置 OSS 后，上传、解析和下载均不创建持久的本地原件副本。数据库保留元数据与解析文本。
+可用 `python -m scripts.sync_originals` 预览旧原件数量，加 `--apply` 同步缺失对象。
+`--prune-verified` 只清理与云端逐字节相同的本地副本。备份时请同时涵盖数据库和 OSS 原件。

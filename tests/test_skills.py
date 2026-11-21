@@ -1,12 +1,12 @@
+import io
+import zipfile
+
 import pytest
 
-from research_agent.skills import parse_skill
+from research_agent.skills import parse_package, parse_skill
 
 
 def make_package(extra):
-    import io
-    import zipfile
-
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr(
@@ -16,6 +16,22 @@ def make_package(extra):
         for path, content in extra.items():
             archive.writestr(path, content)
     return buffer.getvalue()
+
+
+@pytest.mark.parametrize("filename", ["SKILL.md", "skill.zip"])
+def test_user_skill_description_accepts_1000_characters(filename):
+    def skill_file(length):
+        markdown = f"---\nname: review\ndescription: {'文' * length}\n---\n阅读论文。".encode()
+        if filename.endswith(".md"):
+            return markdown
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("review/SKILL.md", markdown)
+        return buffer.getvalue()
+
+    assert len(parse_package(skill_file(1000), filename)["description"]) == 1000
+    with pytest.raises(ValueError, match="1000"):
+        parse_package(skill_file(1001), filename)
 
 
 def test_zip_resources_are_disclosed_progressively():

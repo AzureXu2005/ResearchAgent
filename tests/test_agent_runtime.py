@@ -69,6 +69,29 @@ async def test_missing_key_is_explicit_error(request_data):
     assert not any(event["type"] == "done" for event in events)
 
 
+async def test_word_mcp_failure_keeps_research_reply(request_data, monkeypatch):
+    from research_agent.agent import prompts, runtime
+
+    async def answer_role(request, role, content, *args, **kwargs):
+        if role == prompts.SKILL_ROUTER:
+            return '{"mode":"research","skills":[],"diagram":false}'
+        return "这是一段已完成的研究回答。"
+
+    async def unavailable(markdown):
+        raise TimeoutError("internal diagnostic")
+
+    request_data.prompt = "请精读这篇论文，导出成 Word 文档"
+    monkeypatch.setattr(runtime, "call_role", answer_role)
+    monkeypatch.setattr(runtime, "export_word", unavailable)
+    events = [event async for event in run_agent(request_data)]
+    text = "".join(event["text"] for event in events if event["type"] == "delta")
+    assert "已完成的研究回答" in text
+    assert "Word 附件导出失败" in text
+    assert not any(event["type"] == "artifact" for event in events)
+    assert events[-2]["status"] == "failed"
+    assert events[-1] == {"type": "done"}
+
+
 async def test_sdk_failure_does_not_leak_exception_or_release_draft(request_data, monkeypatch):
     async def fake_role(*args, **kwargs):
         raise RuntimeError("fake-key private traceback")

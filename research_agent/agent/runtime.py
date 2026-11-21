@@ -16,6 +16,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from time import monotonic
+from uuid import uuid4
 
 import httpx
 from agents import (
@@ -35,6 +37,7 @@ from research_agent.agent.context_store import NOTE_TYPES, append_notes, load_re
 from research_agent.agent.preparation import ensure_diagram, prepare_skills
 from research_agent.agent.tools import RunTools
 from research_agent.config import Settings
+from research_agent.word import DOCX_MEDIA_TYPE, export_word, word_requested
 
 # 阅读主线：run_agent → _workflow → context_for / prepare_skills → call_role → _query_role。
 # 主主管可通过 tools.py 的 delegate_task 委派子任务；回复后的笔记提取在独立入口完成。
@@ -100,9 +103,6 @@ async def call_role(
     allow_artifacts: bool = False,
     deny: frozenset[str] = frozenset(),
 ) -> str:
-    from time import monotonic
-    from uuid import uuid4
-
     # 同一个 trace_id 配对开始/结束事件，耗时使用单调时钟，避免系统时间调整影响。
     trace_id, started = str(uuid4()), monotonic()
     queue = request.event_queue
@@ -401,6 +401,9 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
     tools = RunTools(request, queue)
     context = await context_for(request, queue)
     context, needs_diagram = await prepare_skills(request, tools, context, call_role)
+    needs_word = word_requested(request.prompt)
+    if needs_word:
+        context += "\n本轮需要交付 Word。请直接写出完整正文，系统会在成稿后导出附件。"
     if request.general_task:
         await queue.put(
             {
@@ -410,8 +413,7 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
             }
         )
         answer = await call_role(request, prompts.GENERAL, context, 6, tools)
-        await queue.put({"type": "delta", "text": answer})
-        await queue.put({"type": "done"})
+        await deliver_answer(tools, answer, needs_word)
         return
     if needs_diagram:
         context += (
@@ -442,7 +444,43 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
         except AgentFailure:
             warning = "本轮 SVG 生成未通过校验；文字研究继续完成，不能声称图已生成。"
             await queue.put({"type": "status", "stage": "artifact", "message": warning})
+    await deliver_answer(tools, answer, needs_word)
+
+
+async def deliver_answer(tools: RunTools, answer: str, needs_word: bool):
+    queue = tools.queue
     await queue.put({"type": "delta", "text": answer})
+    if needs_word and answer.strip():
+        trace_id, started = str(uuid4()), monotonic()
+        await queue.put(
+            {
+                "type": "step_start",
+                "id": trace_id,
+                "kind": "tool",
+                "name": "DOCX MCP",
+                "status": "running",
+                "input": {"正文字符数": len(answer)},
+            }
+        )
+        try:
+            encoded = await export_word(answer)
+            output = await tools.artifact("研究结果.docx", DOCX_MEDIA_TYPE, encoded)
+            status = "completed"
+        except Exception as exc:
+            logger.warning("Word export failed: %s", type(exc).__name__)
+            status = "failed"
+            warning = "Word 附件导出失败，正文已保留在对话中。"
+            output = {"error": warning}
+            await queue.put({"type": "delta", "text": f"\n\n> {warning}"})
+        await queue.put(
+            {
+                "type": "step_end",
+                "id": trace_id,
+                "status": status,
+                "duration_ms": round((monotonic() - started) * 1000),
+                "output": output,
+            }
+        )
     await queue.put({"type": "done"})
 
 

@@ -24,6 +24,7 @@ from research_agent.models import (
     RunEvent,
 )
 from research_agent.retrieval import KnowledgeStore
+from research_agent.word import DOCX_MEDIA_TYPE, MAX_ARTIFACT_CHARS, decode_docx
 
 logger = logging.getLogger(__name__)
 TERMINAL = {"completed", "failed", "cancelled", "interrupted"}
@@ -301,11 +302,14 @@ class JobManager:
 
     def save_artifact(self, request, event):
         content = str(event.get("content", ""))
-        if len(content) > 500_000:
+        if len(content) > MAX_ARTIFACT_CHARS:
             raise ValueError("生成文件过大")
         name = Path(str(event.get("name", "result.txt")).replace("\\", "/")).name[:240]
         media_type = "image/svg+xml" if name.lower().endswith(".svg") else "text/plain"
         preview_url = None
+        if name.lower().endswith(".docx"):
+            decode_docx(content)
+            media_type = DOCX_MEDIA_TYPE
         if name.lower().endswith(".drawio"):
             from defusedxml import ElementTree
 

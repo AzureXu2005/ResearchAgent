@@ -12,9 +12,12 @@ import yaml
 
 MAX_SKILL_BYTES = 64 * 1024
 MAX_PACKAGE_BYTES = 5 * 1024 * 1024
+MAX_SKILL_DESCRIPTION_CHARS = 1000
 
 
-def parse_skill(data: bytes, filename: str, *, description_limit: int = 500) -> dict[str, str]:
+def parse_skill(
+    data: bytes, filename: str, *, description_limit: int = MAX_SKILL_DESCRIPTION_CHARS
+) -> dict[str, str]:
     if PurePosixPath(filename.replace("\\", "/")).suffix.lower() != ".md":
         raise ValueError("Skill 仅支持 Markdown 文件（例如 SKILL.md），不接受 ZIP 或脚本。")
     if not data or len(data) > MAX_SKILL_BYTES:

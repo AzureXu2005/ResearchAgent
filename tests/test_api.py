@@ -1,15 +1,18 @@
 """Behavior-level tests: auth, tenant isolation, ingestion, replay, and recovery."""
 
 import asyncio
+import io
 import json
 import time
 
 import pytest
+from docx import Document as WordDocument
 from fastapi.testclient import TestClient
 
 from research_agent.config import Settings
 from research_agent.main import create_app
 from research_agent.models import Document, Run
+from research_agent.word import DOCX_MEDIA_TYPE
 
 
 async def successful_runner(request):
@@ -88,6 +91,48 @@ def test_drawio_preview_is_delivered_in_artifact_event(client, app):
     events = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith("data: ")]
     artifact = next(event for event in events if event["type"] == "artifact")
     assert artifact["preview_url"] == preview
+
+
+def test_explicit_word_request_downloads_the_mcp_result(client, app, monkeypatch):
+    from research_agent.agent import prompts
+
+    answer = "# 核心结论\n\n- **降低推理延迟**\n\n| 方法 | 效果 |\n| --- | --- |\n| 缓存 | 减少计算 |"
+
+    async def answer_role(request, role, content, *args, **kwargs):
+        if role == prompts.SKILL_ROUTER:
+            return '{"mode":"general","skills":[],"diagram":false}'
+        return answer
+
+    app.state.jobs.runner = None
+    app.state.settings.deepseek_api_key = "fake-key"
+    monkeypatch.setattr("research_agent.agent.runtime.call_role", answer_role)
+    register(client)
+    conversation = create_conversation(client)
+
+    def run_events(message):
+        response = client.post(
+            f"/api/conversations/{conversation}/runs", json={"message": message}
+        )
+        assert response.status_code == 202, response.text
+        stream = client.get(f"/api/runs/{response.json()['id']}/events").text
+        return [json.loads(line[6:]) for line in stream.splitlines() if line.startswith("data: ")]
+
+    events = run_events("请把结论整理成 Word 文档")
+    artifact = next(event for event in events if event["type"] == "artifact")
+    assert artifact["name"].endswith(".docx")
+    assert "content" not in artifact
+    response = client.get(artifact["url"])
+    assert response.headers["content-type"] == DOCX_MEDIA_TYPE
+    assert response.headers["content-disposition"].startswith("attachment;")
+    word = WordDocument(io.BytesIO(response.content))
+    assert [paragraph.text for paragraph in word.paragraphs] == ["核心结论", "降低推理延迟"]
+    assert word.tables[0].cell(1, 1).text == "减少计算"
+
+    events = run_events("再解释一下 Word 与 PDF 的区别。")
+    assert not any(
+        event["type"] == "artifact" or event.get("name") == "DOCX MCP" for event in events
+    )
+    assert events[-1]["status"] == "completed"
 
 
 def test_auth_sessions_are_revoked_and_cross_site_writes_rejected(client):

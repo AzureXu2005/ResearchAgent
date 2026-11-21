@@ -77,6 +77,19 @@ curl http://127.0.0.1:8000/api/health
 访问 http://YOUR_SERVER_IP。检查注册登录、上传、研究过程 SSE 是否实时、产物下载和知识库检索。
 health 的配置标志并不证明外部服务连通。
 
+## 家目录部署的一键启动
+
+如果项目放在自己的家目录，且当前登录用户拥有项目文件和 sudo 权限，完成依赖安装、
+前端构建、`.env` 配置和空库初始化后，可以用一条命令启动后端：
+
+```bash
+cd ~/ResearchAgent
+bash scripts/start.sh
+```
+
+脚本会按当前目录和用户生成 systemd 服务、设置开机启动并检查 `127.0.0.1:8000/api/health`。
+服务配置有变化时会重启，否则只确保服务已启动。Nginx 仍按上面的步骤单独配置。
+
 ## 后续更新与回退
 
 部署前等待任务完成，记录 `git rev-parse HEAD`，停止 research-agent，备份 data 和 .env。

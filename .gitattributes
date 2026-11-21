@@ -3,3 +3,4 @@
 research_agent/builtin_skills/literature-review/** -text
 research_agent/builtin_skills/scientific-critical-thinking/** -text
 research_agent/builtin_skills/drawio/** -text
+scripts/start.sh text eol=lf

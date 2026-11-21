@@ -124,7 +124,13 @@ MCP 返回图形链接，内容放在 URL fragment，本地保留可编辑 .draw
 默认查看器的代码来自官网。如需查看器也自托管，部署官方 draw.io Web 应用后修改 DRAWIO_BASE_URL。
 该配置是浏览器可访问的编辑器地址，不是 MCP 地址；不能填写仅服务器可达的 localhost。
 MCP 进程仅继承基本运行环境，不继承 OSS/模型凭据。当前禁用自动打开主机浏览器。
-未配置 MCP 时保留兼容的旧 SVG 渲染；已配置但 MCP 失败时明确失败，不静默回退。
+若 Node.js 装在 nvm 等用户目录，可在 `.env` 将 `DRAWIO_MCP_NODE` 设为 `command -v node`
+输出的绝对路径，避免 systemd 的 PATH 差异。
+
+从项目根目录运行 `.venv/bin/python -m scripts.check_drawio` 可检查入口、Node.js 和 MCP
+是否能实际生成链接。通过后重启 `research-agent` 并重新生成一次图。失败时查看
+`sudo journalctl -u research-agent -n 80 --no-pager`。配置了 MCP 但在线预览失败时，网站仍会提供
+SVG 和可下载的 `.drawio` 文件。预览的编辑器地址由访问者的浏览器打开，须能从浏览器访问。
 
 ## OSS 权限和迁移
 

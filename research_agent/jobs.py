@@ -305,10 +305,11 @@ class JobManager:
             raise ValueError("生成文件过大")
         name = Path(str(event.get("name", "result.txt")).replace("\\", "/")).name[:240]
         media_type = "image/svg+xml" if name.lower().endswith(".svg") else "text/plain"
+        preview_url = None
         if name.lower().endswith(".drawio"):
             from defusedxml import ElementTree
 
-            ElementTree.fromstring(content)
+            preview_url = ElementTree.fromstring(content).get("data-preview-url")
             media_type = "application/vnd.jgraph.mxfile"
         if media_type == "image/svg+xml":
             from defusedxml import ElementTree
@@ -355,6 +356,7 @@ class JobManager:
                 "name": name,
                 "media_type": media_type,
                 "url": f"/api/artifacts/{artifact.id}",
+                **({"preview_url": preview_url} if preview_url else {}),
             }
 
     async def ingest(self, document_id: str):

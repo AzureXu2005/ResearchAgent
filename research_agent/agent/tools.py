@@ -6,10 +6,11 @@ import logging
 from pathlib import PurePath
 from time import monotonic
 from uuid import uuid4
+from xml.etree import ElementTree as ET
 
 from agents import FunctionTool
 
-from research_agent.diagrams import DIAGRAM_SCHEMA, layout_diagram, render_svg
+from research_agent.diagrams import DIAGRAM_SCHEMA, layout_diagram, render_drawio, render_svg
 from research_agent.diagrams import render_diagram as render_diagram
 from research_agent.providers.search import ProviderError, SearchProvider
 
@@ -317,18 +318,19 @@ class RunTools:
                 raise ValueError("图文件名必须是不含路径的 .svg 名称。")
             result = {"svg": await self.artifact(name, "image/svg+xml", render_svg(diagram))}
             if self.request.settings.drawio_mcp_entry:
-                try:
-                    from research_agent.drawio import create_drawio
+                from research_agent.drawio import DrawioError, create_drawio
 
+                try:
                     drawio = await create_drawio(self.request.settings, args, diagram=diagram)
-                    filename = PurePath(name).stem + ".drawio"
-                    result["drawio"] = await self.artifact(
-                        filename, "application/vnd.jgraph.mxfile", drawio
-                    )
                 except Exception as exc:
-                    result["drawio_note"] = (
-                        f"draw.io MCP 不可用（{type(exc).__name__}），已交付 SVG 版本。"
-                    )
+                    reason = str(exc) if isinstance(exc, DrawioError) else type(exc).__name__
+                    logger.warning("draw.io preview unavailable: %s", reason)
+                    result["drawio_note"] = f"在线预览暂不可用。可下载并打开 .drawio 文件。{reason}"
+                    drawio = ET.tostring(render_drawio(diagram), encoding="unicode")
+                filename = PurePath(name).stem + ".drawio"
+                result["drawio"] = await self.artifact(
+                    filename, "application/vnd.jgraph.mxfile", drawio
+                )
             return result
         # 产物只允许白名单文本后缀和不含路径的文件名；这里不执行生成的代码。
         if name == "create_file":

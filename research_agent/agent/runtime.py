@@ -293,7 +293,7 @@ async def _query_role(
                     + content[-6000:]
                     + "\n已完成的调用与产出：\n"
                     + evidence[-18000:]
-                    + "\n减少调用工具次数，尽快依据现有证据输出本阶段结果，明确未核实项。"
+                    + "\n依据现有证据先回答核心问题，只说明会影响主要结论的缺口。"
                 )
                 return await _query_role(request, role_prompt, final_input, 1)
             except Exception:
@@ -448,19 +448,21 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
 
 # 不再调用模型的兜底：输出已有来源节选并明确未核实，避免预算耗尽后仍无回复。
 def evidence_fallback(request, tools):
-    rows = ["本轮问题：" + request.prompt, "以下是已取得的相关资料，尚未完成综合核实："]
-    for source in list(tools.sources.values())[:8]:
+    rows = ["本次未能生成结论。以下是已找到的资料："]
+    for source in tools.sources.values():
         if source.get("assessment", {}).get("relevance") == "excluded":
             continue
         title = source.get("title") or source.get("name") or "来源"
         url = source.get("url", "")
         rows.append(
-            f"- [{title}]({url})：{str(source.get('text', ''))[:600]}"
+            f"- [{title}]({url})：{str(source.get('text', ''))[:220]}"
             if url
-            else f"- {title}：{str(source.get('text', ''))[:600]}"
+            else f"- {title}：{str(source.get('text', ''))[:220]}"
         )
-    if len(rows) == 2:
-        rows.append("当前没有取得可核实的来源，不能给出确定结论。")
+        if len(rows) == 5:
+            break
+    if len(rows) == 1:
+        return "本次未找到足够资料来回答。"
     return "\n\n".join(rows)
 
 
@@ -480,8 +482,7 @@ async def run_agent(request: AgentRequest) -> AsyncIterator[dict]:
                 await queue.put(
                     {
                         "type": "delta",
-                        "text": request.checkpoint
-                        + "\n\n后续处理未完成，以上为已取得的阶段结果；未完成的核实不视为已完成。",
+                        "text": request.checkpoint,
                     }
                 )
                 await queue.put({"type": "done"})

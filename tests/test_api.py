@@ -67,6 +67,29 @@ def wait_document(client, document_id):
     pytest.fail("Document did not settle")
 
 
+def test_drawio_preview_is_delivered_in_artifact_event(client, app):
+    preview = "https://app.diagrams.net/#Rsample"
+
+    async def runner(request):
+        yield {
+            "type": "artifact",
+            "name": "model.drawio",
+            "content": f'<mxGraphModel data-preview-url="{preview}"><root/></mxGraphModel>',
+        }
+        yield {"type": "delta", "text": "图已生成。"}
+
+    app.state.jobs.runner = runner
+    register(client)
+    conversation = create_conversation(client)
+    response = client.post(f"/api/conversations/{conversation}/runs", json={"message": "绘图"})
+    assert response.status_code == 202
+    run_id = response.json()["id"]
+    stream = client.get(f"/api/runs/{run_id}/events").text
+    events = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith("data: ")]
+    artifact = next(event for event in events if event["type"] == "artifact")
+    assert artifact["preview_url"] == preview
+
+
 def test_auth_sessions_are_revoked_and_cross_site_writes_rejected(client):
     assert client.get("/api/conversations").status_code == 401
     user = register(client)

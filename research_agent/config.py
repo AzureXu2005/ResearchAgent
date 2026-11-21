@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     oss_endpoint: str = ""
     oss_prefix: str = ""
     drawio_mcp_entry: str = ""
+    drawio_mcp_node: str = "node"
     drawio_base_url: str = "https://app.diagrams.net/"
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"

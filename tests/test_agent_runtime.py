@@ -640,6 +640,21 @@ async def test_create_diagram_always_delivers_svg_artifact(request_data):
     assert "drawio" not in result  # draw.io not configured in test settings
 
 
+async def test_configured_drawio_keeps_editable_file_when_mcp_entry_missing(request_data, tmp_path):
+    from xml.etree import ElementTree
+
+    request_data.settings.drawio_mcp_entry = str(tmp_path / "missing.js")
+    tools = RunTools(request_data, asyncio.Queue())
+    result = await tools.dispatch(
+        "create_diagram",
+        {"title": "Model", "nodes": [{"id": "a", "label": "A", "stage": 0, "lane": 0}], "edges": []},
+    )
+    assert "DRAWIO_MCP_ENTRY" in result["drawio_note"]
+    assert result["drawio"]["name"].endswith(".drawio")
+    graph = ElementTree.fromstring(tools.artifacts[-1]["content"])
+    assert graph.tag == "mxGraphModel" and graph.get("data-preview-url") is None
+
+
 async def test_context_notes_persist_dedupe_and_load_relevantly(request_data, tmp_path):
     from research_agent.agent.context_store import append_notes, load_relevant_notes
 

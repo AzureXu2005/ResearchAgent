@@ -1,0 +1,5 @@
+start:
+bash scripts/start.sh
+
+stop:
+sudo systemctl stop research-agent

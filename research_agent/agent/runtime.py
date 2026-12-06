@@ -80,6 +80,7 @@ class AgentRequest:
     # waiting 供外层计时器排除人机交互等待；stop_research 阻止新增联网调用。
     waiting: bool = False
     general_task: bool = False
+    search_scope: str = "standard"
     stop_research: bool = False
     # 保存可交付的阶段结果，后续模型或工具失败时用作兜底。
     checkpoint: str = ""
@@ -194,6 +195,8 @@ async def _query_role(
         # 子角色权限通过实际工具列表限制，不能只依赖提示词约束。
         if deny:
             functions = [f for f in functions if f.name not in deny]
+        if role_prompt != prompts.SUPERVISOR:
+            functions = [f for f in functions if f.name not in {"finish_search", "write_file", "bash"}]
         if role_prompt == prompts.GENERAL:
             functions = [f for f in functions if f.name in {"search_web", "fetch_page"}]
         base_instructions = prompts.TRUST + "\n" + role_prompt
@@ -213,21 +216,25 @@ async def _query_role(
             }:
                 used = int(getattr(context.usage, "requests", 0) or 0)
                 remaining = max(0, max_turns - used)
-                searches_left = max(
-                    0, request.settings.agent_search_call_limit - tools.search_calls
-                )
+                search_closed = tools.search_closed
+                searches_left = 0 if search_closed else max(0, tools.search_limit - tools.search_calls)
+                fetches_left = 0 if request.stop_research else max(0, tools.fetch_limit - tools.fetch_calls)
                 tool_left = max(0, request.settings.agent_tool_call_limit - tools.calls)
                 text += (
                     f"\n[本轮预算] 剩余模型轮次：{remaining}；剩余搜索次数：{searches_left}；"
-                    f"剩余工具调用次数：{tool_left}。"
+                    f"剩余原文访问次数：{fetches_left}；剩余工具调用次数：{tool_left}。"
                     + (
                         f"研究备用搜索：最多再用 {tools.search_reserve_left} 次，"
                         "只为尚未解决的具体证据缺口填写 evidence_gap；"
-                        if tools.search_reserve_left
+                        if tools.search_reserve_left and not search_closed
                         else ""
                     )
-                    + "预算充足时先读关键证据再扩展；"
-                    "剩余轮次不超过2时立即输出最终答案并标注未核实项；不要为了用完预算而搜索。"
+                    + (search_closed or (
+                        f"已发现去重后候选 {tools.new_works} 项，"
+                        f"连续无新增 {tools.searches_without_progress} 次。"
+                        "按本轮问题逐项判断证据，覆盖后收尾；有实质缺口再换检索角度。"
+                    ))
+                    + "剩余轮次不超过2时直接交付已有结果。"
                 )
             return text
 

@@ -142,8 +142,13 @@ async def test_artifacts_are_text_only_and_svg_escapes_injection(request_data):
     tools = RunTools(request_data, queue)
     result = await tools.invoke("create_file", {"name": "../secret.py", "content": "pass"})
     assert result["is_error"]
-    result = await tools.invoke("create_file", {"name": "attack.html", "content": "<script/>"})
+    assert "不可包含路径" in result["content"][0]["text"]
+    result = await tools.invoke("create_file", {"name": "file.exe", "content": "data"})
     assert result["is_error"]
+    assert "支持的后缀" in result["content"][0]["text"]
+    result = await tools.invoke("create_file", {"name": "report.html", "content": "a" * 100_001})
+    assert result["is_error"]
+    assert "内容最多 100000 字符" in result["content"][0]["text"]
     svg = render_diagram("<script>alert(1)</script>", ["A & B", "Output"], [[0, 1]])
     assert "<script>" not in svg
     assert "&lt;script&gt;" in svg
@@ -153,6 +158,29 @@ async def test_artifacts_are_text_only_and_svg_escapes_injection(request_data):
     artifact = await tools.dispatch("create_file", {"name": "model.py", "content": "print('hi')"})
     assert artifact["status"] == "created"
     assert not (request_data.workspace / "model.py").exists()
+
+
+async def test_malformed_html_tool_arguments_are_recoverable(request_data):
+    queue = asyncio.Queue()
+    tools = RunTools(request_data, queue)
+    create_file = next(tool for tool in tools.functions() if tool.name == "create_file")
+    malformed = '{"name":"report.html","content":"private truncated markup'
+    error = json.loads(await create_file.on_invoke_tool(None, malformed))
+    assert error["is_error"]
+    assert "JSON 不完整" in error["content"][0]["text"]
+    trace = [queue.get_nowait() for _ in range(queue.qsize())]
+    assert trace[0]["input"] == {"参数字符数": len(malformed)}
+    assert trace[-1]["status"] == "failed"
+    assert "private truncated markup" not in json.dumps(trace)
+    assert not tools.artifacts
+
+    invalid_shape = json.loads(await create_file.on_invoke_tool(None, "[]"))
+    assert invalid_shape["is_error"]
+    assert "Schema" in invalid_shape["content"][0]["text"]
+    valid = json.dumps({"name": "report.html", "content": "<!DOCTYPE html><h1>报告</h1>"})
+    recovered = json.loads(await create_file.on_invoke_tool(None, valid))
+    assert not recovered["is_error"]
+    assert tools.artifacts[0]["name"] == "report.html"
 
 
 async def test_generator_close_cancels_model_work(request_data, monkeypatch):
@@ -501,6 +529,82 @@ async def test_search_count_cache_and_soft_stop(request_data, monkeypatch):
     assert result["is_error"]
     assert calls == [("ECG", 3)]
     assert "Evidence" in request_data.checkpoint
+
+
+async def test_search_stalls_on_duplicate_papers_but_cached_verification_continues(
+    request_data, monkeypatch
+):
+    tools = RunTools(request_data, asyncio.Queue())
+    search_calls, fetch_calls = [], []
+    urls = [
+        "https://arxiv.org/abs/2512.00001v1",
+        "https://arxiv.org/pdf/2512.00001v2.pdf?utm_source=search",
+        "https://example.org/published",
+    ]
+
+    async def search(query, count):
+        search_calls.append(query)
+        return [{"url": urls[int(query)], "title": "A Study of Citation Networks"}]
+
+    async def fetch(url):
+        fetch_calls.append(url)
+        return {"url": url, "text": "a" * 20000}
+
+    monkeypatch.setattr(tools.provider, "search", search)
+    monkeypatch.setattr(tools.provider, "fetch", fetch)
+    for query in ("0", "1", "2"):
+        assert not (await tools.invoke("search_web", {"query": query}))["is_error"]
+    assert tools.new_works == 1
+    assert (await tools.invoke("search_web", {"query": "3"}))["is_error"]
+    assert not (await tools.invoke("fetch_page", {"url": urls[0]}))["is_error"]
+    request_data.stop_research = True
+    assert not (await tools.invoke("fetch_page", {"url": urls[0], "offset": 16000}))["is_error"]
+    assert (await tools.invoke("fetch_page", {"url": urls[1]}))["is_error"]
+    assert search_calls == ["0", "1", "2"]
+    assert fetch_calls == [urls[0]]
+
+
+async def test_broad_search_can_expand_and_then_stop_on_coverage(request_data, monkeypatch):
+    request_data.settings.agent_search_call_limit = 8
+    request_data.search_scope = "focused"
+    tools = RunTools(request_data, asyncio.Queue())
+    assert tools.search_limit == 3
+    request_data.search_scope = "broad"
+    assert tools.search_limit == 8
+
+    async def search(query, count):
+        return [{"url": f"https://example.org/papers/{query}"}]
+
+    monkeypatch.setattr(tools.provider, "search", search)
+    for index in range(7):
+        assert not (await tools.invoke("search_web", {"query": str(index)}))["is_error"]
+    await tools.invoke("finish_search", {"reason": "用户指定的三个子问题都有来源。"})
+    assert (await tools.invoke("search_web", {"query": "8"}))["is_error"]
+    assert tools.search_calls == 7
+    tool = next(tool for tool in tools.functions() if tool.name == "search_web")
+    assert not tool.is_enabled(None, None)
+
+
+async def test_scratch_tools_isolate_files_and_keep_content_out_of_trace(request_data):
+    tools = RunTools(request_data, asyncio.Queue())
+    notes = request_data.workspace / "context-notes.jsonl"
+    notes.write_text("persistent", encoding="utf-8")
+    content = "Beta\nAlpha\nBeta"
+    assert not (await tools.invoke("write_file", {"name": "papers.txt", "content": content}))[
+        "is_error"
+    ]
+    result = await tools.invoke("bash", {"command": "uniq", "name": "papers.txt"})
+    assert json.loads(result["content"][0]["text"])["text"] == "Beta\nAlpha"
+    assert (await tools.invoke("write_file", {"name": "../context-notes.jsonl", "content": "no"}))[
+        "is_error"
+    ]
+    assert (await tools.invoke("bash", {"command": "grep; python", "name": "papers.txt"}))[
+        "is_error"
+    ]
+    assert notes.read_text(encoding="utf-8") == "persistent"
+    while not tools.queue.empty():
+        trace = json.dumps(tools.queue.get_nowait(), ensure_ascii=False)
+        assert "Beta" not in trace
 
 
 async def test_time_budget_requests_finalization_without_cancelling(request_data):

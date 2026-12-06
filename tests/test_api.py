@@ -3,15 +3,18 @@
 import asyncio
 import io
 import json
+import os
 import time
 
 import pytest
 from docx import Document as WordDocument
 from fastapi.testclient import TestClient
 
+from research_agent.agent.tools import RunTools
 from research_agent.config import Settings
 from research_agent.main import create_app
 from research_agent.models import Document, Run
+from research_agent.scratch import ScratchSpace
 from research_agent.word import DOCX_MEDIA_TYPE
 
 
@@ -93,6 +96,37 @@ def test_drawio_preview_is_delivered_in_artifact_event(client, app):
     assert artifact["preview_url"] == preview
 
 
+def test_html_artifact_is_downloaded_with_original_utf8_content(client, app):
+    html = '<!DOCTYPE html><meta charset="utf-8"><h1>研究报告</h1><script>void 0</script>'
+
+    async def runner(request):
+        queue = asyncio.Queue()
+        tools = RunTools(request, queue)
+        result = await tools.invoke("create_file", {"name": "研究报告.html", "content": html})
+        assert not result["is_error"]
+        while not queue.empty():
+            yield queue.get_nowait()
+        yield {"type": "delta", "text": "报告已生成。"}
+
+    app.state.jobs.runner = runner
+    register(client)
+    conversation = create_conversation(client)
+    run = client.post(
+        f"/api/conversations/{conversation}/runs", json={"message": "交付 HTML 报告"}
+    )
+    assert run.status_code == 202
+    stream = client.get(f"/api/runs/{run.json()['id']}/events").text
+    events = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith("data: ")]
+    artifact = next(event for event in events if event["type"] == "artifact")
+    assert artifact["name"] == "研究报告.html"
+    assert artifact["media_type"] == "text/html"
+    response = client.get(artifact["url"])
+    assert response.content == html.encode("utf-8")
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert response.headers["content-disposition"].startswith("attachment;")
+    assert response.headers["content-security-policy"].startswith("sandbox;")
+
+
 def test_explicit_word_request_downloads_the_mcp_result(client, app, monkeypatch):
     from research_agent.agent import prompts
 
@@ -106,7 +140,7 @@ def test_explicit_word_request_downloads_the_mcp_result(client, app, monkeypatch
     app.state.jobs.runner = None
     app.state.settings.deepseek_api_key = "fake-key"
     monkeypatch.setattr("research_agent.agent.runtime.call_role", answer_role)
-    register(client)
+    user = register(client)
     conversation = create_conversation(client)
 
     def run_events(message):
@@ -128,11 +162,43 @@ def test_explicit_word_request_downloads_the_mcp_result(client, app, monkeypatch
     assert [paragraph.text for paragraph in word.paragraphs] == ["核心结论", "降低推理延迟"]
     assert word.tables[0].cell(1, 1).text == "减少计算"
 
+    workspace = app.state.settings.data_dir / "workspaces" / user["id"] / conversation
+    scratch = ScratchSpace(workspace)
+    scratch.write("draft.txt", "过期的中间草稿")
+    old = time.time() - 8 * 86400
+    os.utime(scratch.root, (old, old))
+    assert app.state.jobs.clean_scratch() == 1
+    assert not scratch.root.exists()
+    assert client.get(artifact["url"]).content == response.content
+
     events = run_events("再解释一下 Word 与 PDF 的区别。")
     assert not any(
         event["type"] == "artifact" or event.get("name") == "DOCX MCP" for event in events
     )
     assert events[-1]["status"] == "completed"
+
+
+def test_scratch_cleanup_preserves_waiting_conversation_and_persistent_notes(client, app):
+    user = register(client)
+    conversation = create_conversation(client)
+    workspace = app.state.settings.data_dir / "workspaces" / user["id"] / conversation
+    workspace.mkdir(parents=True)
+    notes = workspace / "context-notes.jsonl"
+    notes.write_text("{}", encoding="utf-8")
+    scratch = ScratchSpace(workspace)
+    scratch.write("p.tsv", "paper")
+    old = time.time() - 8 * 86400
+    os.utime(scratch.root, (old, old))
+    with app.state.session_factory() as db:
+        run = Run(user_id=user["id"], conversation_id=conversation, status="waiting")
+        db.add(run)
+        db.commit()
+        assert app.state.jobs.clean_scratch() == 0
+        assert scratch.files() == ["p.tsv"]
+        run.status = "completed"
+        db.commit()
+    assert app.state.jobs.clean_scratch() == 1
+    assert notes.exists()
 
 
 def test_auth_sessions_are_revoked_and_cross_site_writes_rejected(client):

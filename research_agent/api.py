@@ -31,6 +31,7 @@ from research_agent.models import (
     new_id,
 )
 from research_agent.retrieval import KnowledgeStore
+from research_agent.scratch import ScratchSpace
 from research_agent.skills import MAX_PACKAGE_BYTES, builtin_skills, parse_package
 from research_agent.storage import FileStore, StorageError
 from research_agent.word import DOCX_MEDIA_TYPE, decode_docx
@@ -262,6 +263,10 @@ async def create_run(
 
     workspace = settings.data_dir.resolve() / "workspaces" / user.id / conversation_id
     workspace.mkdir(parents=True, exist_ok=True)
+    try:
+        ScratchSpace(workspace).touch()
+    except OSError:
+        logger.warning("Could not update scratch workspace timestamp")
     agent_request = AgentRequest(
         user_id=user.id,
         conversation_id=conversation_id,
@@ -732,9 +737,13 @@ def get_artifact(
 ):
     artifact = owned(db, Artifact, artifact_id, user.id)
     disposition = "attachment" if download or artifact.media_type != "image/svg+xml" else "inline"
+    # HTML artifacts are files to download, never active pages on the application origin.
+    media_type = (
+        "application/octet-stream" if artifact.media_type == "text/html" else artifact.media_type
+    )
     return Response(
         decode_docx(artifact.content) if artifact.media_type == DOCX_MEDIA_TYPE else artifact.content,
-        media_type=artifact.media_type,
+        media_type=media_type,
         headers={
             "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(artifact.name)}",
             "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'",

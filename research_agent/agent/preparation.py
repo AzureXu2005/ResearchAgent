@@ -33,6 +33,9 @@ async def prepare_skills(request, tools, context, call_role):
     try:
         routing = json.loads(clean_json(raw))
         request.general_task = routing.get("mode") == "general" and not request.documents
+        scope = routing.get("search_scope")
+        if scope in ("focused", "standard", "broad"):
+            request.search_scope = scope
         needs_diagram = routing.get("diagram") is True
         selections = routing.get("skills", [])
         if not isinstance(selections, list):

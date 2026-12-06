@@ -1,24 +1,30 @@
-"""Request-scoped SDK tools. Content is data; no shell or arbitrary filesystem access."""
+"""Request-scoped SDK tools for evidence, artifacts and bounded text operations."""
 
 import asyncio
 import json
 import logging
 from pathlib import PurePath
 from time import monotonic
+from urllib.parse import urldefrag
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
 from agents import FunctionTool
+from jsonschema import ValidationError, validate
 
+from research_agent.agent.search_progress import source_keys
 from research_agent.diagrams import DIAGRAM_SCHEMA, layout_diagram, render_drawio, render_svg
 from research_agent.diagrams import render_diagram as render_diagram
 from research_agent.providers.search import ProviderError, SearchProvider
+from research_agent.scratch import COMMANDS, MAX_CALLS, SCRATCH_TOOLS, ScratchSpace
 
 # 调用链：definitions 声明工具 → functions 注册到 SDK → handler 校验 → invoke 管理 → dispatch 执行。
 logger = logging.getLogger(__name__)
 
 
 SEARCH_TOOLS = {"search_web", "search_arxiv", "search_tavily"}
+TEXT_ATTACHMENT_SUFFIXES = (".py", ".md", ".txt", ".json", ".csv", ".tex", ".html")
+MAX_TEXT_ATTACHMENT_CHARS = 100_000
 
 
 # 一轮请求的工具容器；主管与子 Agent 共享实例，因此共享预算、证据和产物。
@@ -35,6 +41,14 @@ class RunTools:
         self.search_calls = 0
         self._reserve_gaps: set[str] = set()
         self._last_search_found_new = False
+        self._seen_works: set[str] = set()
+        self.searches_without_progress = 0
+        self.new_works = 0
+        self.search_finished = False
+        self.fetch_calls = 0
+        self._pages: dict[str, dict] = {}
+        self.scratch = ScratchSpace(request.workspace)
+        self.scratch_calls = 0
         self.delegations = 0
         self.document_reads = 0
         # 相同工具名和参数的网络结果在本轮复用；arXiv 锁控制请求间隔。
@@ -64,35 +78,96 @@ class RunTools:
         )
 
     @property
+    def search_limit(self) -> int:
+        caps = {"focused": 3, "standard": 6}
+        scope = "focused" if self.request.general_task else self.request.search_scope
+        limit = self.request.settings.agent_search_call_limit
+        return min(limit, caps.get(scope, limit))
+
+    @property
+    def fetch_limit(self) -> int:
+        scope = "focused" if self.request.general_task else self.request.search_scope
+        return {"focused": 5, "standard": 10, "broad": 18}.get(scope, 10)
+
+    @property
     def search_reserve_left(self) -> int:
-        if self.request.general_task or self.request.stop_research:
+        if self.request.general_task or self.request.stop_research or self.search_finished:
             return 0
-        return max(0, self.request.settings.agent_search_reserve - len(self._reserve_gaps))
+        reserve = self.request.settings.agent_search_reserve
+        if self.request.search_scope == "focused":
+            reserve = min(1, reserve)
+        return max(0, reserve - len(self._reserve_gaps))
+
+    @property
+    def search_closed(self) -> str:
+        if self.request.stop_research:
+            return "已到任务时间边界，请根据已有证据收尾。"
+        if self.search_finished:
+            return "已结束候选检索。只核查仍影响结论的关键原文，随后作答。"
+        broad = self.request.search_scope == "broad"
+        stagnant = 3 if broad or not self.new_works else 2
+        if self.searches_without_progress >= stagnant:
+            return f"连续 {self.searches_without_progress} 次搜索没有新增候选，请用现有证据收尾。"
+        can_extend = self._last_search_found_new or (
+            broad and not self._reserve_gaps and self.searches_without_progress < 2
+        )
+        if self.search_calls >= self.search_limit and (not self.search_reserve_left or not can_extend):
+            return f"已完成{self.search_calls}次搜索，请核查关键原文并作答。"
+        return ""
 
     def _consume_search_budget(self, values: dict):
-        limit = self.request.settings.agent_search_call_limit
-        if self.search_calls >= limit:
+        if self.search_closed:
+            raise ValueError(self.search_closed)
+        if self.search_calls >= self.search_limit:
             gap = " ".join(values.get("evidence_gap", "").casefold().split())
-            if (
-                not self.search_reserve_left
-                or not self._last_search_found_new
-                or not gap
-                or gap in self._reserve_gaps
-            ):
+            if not gap or gap in self._reserve_gaps:
                 raise ValueError(
-                    f"已完成{self.search_calls}次搜索。仅在上一轮有新增来源且还存在新的具体证据缺口时"
-                    "可用 evidence_gap 申请备用搜索；否则核实已找到的网页或根据现有证据收尾。"
+                    "备用搜索需要一个尚未核查且会改变答案的 evidence_gap。"
                 )
             self._reserve_gaps.add(gap)
         self.search_calls += 1
         self._last_search_found_new = False
 
+    def _record_search(self, payload):
+        results = payload if isinstance(payload, list) else payload.get("results", [])
+        added = 0
+        for source in results:
+            keys = source_keys(source)
+            if keys and not keys.intersection(self._seen_works):
+                added += 1
+            self._seen_works.update(keys)
+        self.new_works += added
+        self.searches_without_progress = 0 if added else self.searches_without_progress + 1
+        self._last_search_found_new = bool(added)
+
     # 统一调用边界：轨迹、预算、缓存、错误转换都在这里处理，具体业务交给 dispatch。
-    async def invoke(self, name: str, values: dict) -> dict:
+    async def invoke(self, name: str, values: dict | str, *, schema: dict | None = None) -> dict:
         # 缓存命中和失败尝试也计入工具总调用数；只有实际尝试搜索才增加搜索计数。
         self.calls += 1
         trace_id, started = str(uuid4()), monotonic()
-        schemas = {n: schema for n, _, schema in self.definitions(True)}
+        if schema is None:
+            schema = next((spec for n, _, spec in self.definitions(True) if n == name), {})
+        argument_error = ""
+        raw_length = None
+        if isinstance(values, str):
+            # 长附件的工具参数可能被模型截断。返回可纠正的工具错误，避免中断整轮。
+            raw_length = len(values)
+            try:
+                values = json.loads(values)
+                validate(values, schema)
+            except (ValueError, RecursionError):
+                argument_error = (
+                    "工具参数 JSON 不完整或格式错误。请重新提交完整参数；"
+                    "生成长附件时可压缩冗余代码，并保留用户要求的功能。"
+                )
+            except ValidationError:
+                argument_error = "工具参数不符合 Schema，请修正后重试。"
+        if argument_error:
+            trace_input = {"参数字符数": raw_length}
+        elif name in SCRATCH_TOOLS:
+            trace_input = {k: v for k, v in values.items() if k != "content"}
+        else:
+            trace_input = values
         await self.queue.put(
             {
                 "type": "step_start",
@@ -100,8 +175,8 @@ class RunTools:
                 "kind": "tool",
                 "name": name,
                 "status": "running",
-                "input": values,
-                "schema": self.json_schema(schemas.get(name, {})),
+                "input": trace_input,
+                "schema": self.json_schema(schema),
             }
         )
         await self.queue.put({"type": "status", "stage": "tool", "message": f"正在使用 {name}"})
@@ -109,12 +184,14 @@ class RunTools:
         try:
             if self.calls > self.request.settings.agent_tool_call_limit:
                 raise ValueError("本轮工具调用已达上限，请使用已有证据完成并注明缺口。")
+            if argument_error:
+                raise ValueError(argument_error)
             search = name in SEARCH_TOOLS
             network = search or name == "fetch_page"
             cache_args = values
             if search:
                 cache_args = {
-                    "query": values["query"].strip(),
+                    "query": " ".join(values["query"].split()),
                     "count": values.get("count", 5),
                 }
             elif name == "fetch_page":
@@ -123,21 +200,17 @@ class RunTools:
             if key in self.cache:
                 payload = self.cache[key]
             else:
-                # 软停止只阻止新的联网请求；已有缓存仍可读取，本地附件工具仍可使用。
-                if network and self.request.stop_research:
-                    raise ValueError(
-                        "检索已结束。不要再调用检索工具，请立即依据已有证据回答本轮问题并标明缺口。"
-                    )
                 if search:
                     self._consume_search_budget(values)
-                before = len(self.sources)
                 payload = await self.dispatch(name, values)
                 if search:
-                    self._last_search_found_new = len(self.sources) > before
+                    self._record_search(payload)
                 if network:
                     self.cache[key] = payload
                 # 每次取得来源后更新纯文本检查点，后续模型失败也能向用户交付已有资料。
-                if self.sources:
+                if self.sources and (
+                    network or name in {"search_knowledge", "read_document", "assess_source"}
+                ):
                     from research_agent.agent.runtime import evidence_fallback
 
                     self.request.checkpoint = evidence_fallback(self.request, self)
@@ -172,7 +245,8 @@ class RunTools:
                 "id": trace_id,
                 "status": "failed" if error else "completed",
                 "duration_ms": round((monotonic() - started) * 1000),
-                "output": payload,
+                "output": {k: v for k, v in payload.items() if k != "text"}
+                if name in SCRATCH_TOOLS else payload,
             }
         )
         return self.result(payload, error)
@@ -187,6 +261,14 @@ class RunTools:
 
     # 工具分发层只允许预先实现的能力，不提供任意命令执行或任意文件路径访问。
     async def dispatch(self, name: str, args: dict):
+        if name in SCRATCH_TOOLS:
+            if self.request.general_task or self.scratch_calls >= MAX_CALLS:
+                raise ValueError("本轮临时处理工具不可用或已达到调用上限。")
+            self.scratch_calls += 1
+            return self.scratch.run(name, **args)
+        if name == "finish_search":
+            self.search_finished = True
+            return {"status": "已结束候选检索", "reason": args["reason"]}
         if name == "ask_user":
             if not self.request.ask_user:
                 raise ValueError("本轮不支持交互，请在最终回复中说明缺失信息。")
@@ -242,7 +324,13 @@ class RunTools:
             )
         # offset 是字符偏移量：每次只返回一个窗口，并告知是否还有后续正文。
         if name == "fetch_page":
-            value = await self.provider.fetch(args["url"])
+            url = urldefrag(args["url"])[0]
+            if url not in self._pages:
+                if self.request.stop_research or self.fetch_calls >= self.fetch_limit:
+                    raise ValueError("原文访问额度已用完。可继续阅读已取得的原文，或据现有证据作答。")
+                self.fetch_calls += 1
+                self._pages[url] = await self.provider.fetch(url)
+            value = self._pages[url].copy()
             offset = max(0, args.get("offset", 0))
             text = value["text"]
             value["text"] = text[offset : offset + 16000]
@@ -335,17 +423,26 @@ class RunTools:
         # 产物只允许白名单文本后缀和不含路径的文件名；这里不执行生成的代码。
         if name == "create_file":
             filename, content = args["name"], args["content"]
+            extension = PurePath(filename).suffix.lower()
             if (
                 not filename
                 or len(filename) > 100
-                or "/" in filename
-                or "\\" in filename
-                or PurePath(filename).suffix.lower()
-                not in {".py", ".md", ".txt", ".json", ".csv", ".tex"}
-                or len(content) > 100000
+                or any(char in filename for char in '/\\:*?"<>|')
+                or any(ord(char) < 32 for char in filename)
             ):
-                raise ValueError("只能生成有安全文件名的文本附件，内容不能超过 100000 字符。")
-            return await self.artifact(filename, "text/plain", content)
+                raise ValueError("附件名须为 1–100 字符的文件名，不可包含路径或非法字符。")
+            if extension not in TEXT_ATTACHMENT_SUFFIXES:
+                supported = "、".join(TEXT_ATTACHMENT_SUFFIXES)
+                raise ValueError(f"create_file 支持的后缀：{supported}。SVG 和 draw.io 请用 create_diagram。")
+            if len(content) > MAX_TEXT_ATTACHMENT_CHARS:
+                raise ValueError(f"文本附件内容最多 {MAX_TEXT_ATTACHMENT_CHARS} 字符。")
+            if extension == ".py" and (
+                len(content.encode("utf-8")) > 16 * 1024
+                or sum(a["name"].lower().endswith(".py") for a in self.artifacts) >= 2
+            ):
+                raise ValueError("每轮最多交付两个 16 KiB 内的 Python 示例。")
+            media_type = "text/html" if extension == ".html" else "text/plain"
+            return await self.artifact(filename, media_type, content)
         raise ValueError("未知工具。")
 
     # 若尚未读附件却开始联网，只提醒一次；这是提示而非禁止搜索。
@@ -464,6 +561,20 @@ class RunTools:
     def definitions(self, allow_artifacts: bool = True):
         definitions = [
             (
+                "finish_search",
+                "当关键问题已覆盖，或下一次搜索不会实质改变答案时，结束候选检索。仍可读取原文和附件。",
+                {
+                    "type": "object",
+                    "properties": {
+                        "reason": {
+                            "type": "string", "minLength": 1, "maxLength": 240,
+                            "description": "说明已覆盖哪些核心问题，或剩余证据为何不足以继续搜索。",
+                        },
+                    },
+                    "required": ["reason"],
+                },
+            ),
+            (
                 "ask_user",
                 "仅当关键信息缺失导致无法继续或实质歧义不可自行消解时提问；2–3候选+自由输入。",
                 {
@@ -569,6 +680,62 @@ class RunTools:
         ]
         if self.request.settings.tavily_api_key:
             definitions.append(("search_tavily", "使用 Tavily 交叉检索公开资料。", {"query": str}))
+        if not self.request.general_task:
+            file_name = {"type": "string", "description": "会话临时文本文件名，如 papers.tsv。"}
+            definitions.extend([
+                (
+                    "read_file",
+                    "读取本会话临时文件的一个字符窗口。读取论文请用 read_document。",
+                    {
+                        "type": "object",
+                        "properties": {
+                            "name": file_name,
+                            "offset": {"type": "integer", "minimum": 0},
+                        },
+                        "required": ["name"],
+                    },
+                ),
+                (
+                    "write_file",
+                    "写入或覆盖会话临时文本，用于整理题录、数据和摘录。单文件最多 64 KiB。",
+                    {
+                        "type": "object",
+                        "properties": {
+                            "name": file_name,
+                            "content": {"type": "string", "maxLength": 65536},
+                        },
+                        "required": ["name", "content"],
+                    },
+                ),
+                (
+                    "bash",
+                    "对会话临时文本执行白名单命令：列文件、筛选、排序、去重或统计。",
+                    {
+                        "type": "object",
+                        "properties": {
+                            "command": {
+                                "type": "string", "enum": list(COMMANDS),
+                                "description": "填写单个命令名；无脚本、管道、重定向或执行系统命令。",
+                            },
+                            "name": {**file_name, "description": "输入文件名；ls 无需填写。"},
+                            "query": {
+                                "type": "string", "maxLength": 200,
+                                "description": "grep 的字面查找词，不区分大小写，不解析正则。",
+                            },
+                            "limit": {
+                                "type": "integer", "minimum": 1, "maximum": 100,
+                                "description": "返回行数，默认 20；ls 和 wc 不使用。",
+                            },
+                            "output": {
+                                "type": "string",
+                                "description": "可选临时输出文件名。保存排序、去重和筛选的完整结果，"
+                                "或 head/tail 所选行。ls 和 wc 不使用。",
+                            },
+                        },
+                        "required": ["command"],
+                    },
+                ),
+            ])
         if allow_artifacts:
             definitions.extend(
                 [
@@ -579,7 +746,8 @@ class RunTools:
                     ),
                     (
                         "create_file",
-                        "生成可下载的代码/Markdown/LaTeX/JSON/CSV文本附件；不会执行代码。",
+                        "生成可下载的 HTML、Markdown、纯文本、LaTeX、JSON、CSV 或小型 Python 示例。"
+                        "HTML 请提供完整页面并使用 UTF-8 编码声明。SVG 和 draw.io 请用 create_diagram。",
                         {"name": str, "content": str},
                     ),
                 ]
@@ -598,7 +766,7 @@ class RunTools:
                         "evidence_gap": {
                             "type": "string",
                             "maxLength": 240,
-                            "description": "基础次数用完后才填写。说明仍缺哪项证据以及这次查询如何补足。不重复已用缺口。",
+                            "description": "说明本次查询要补哪个具体证据缺口。使用备用次数时必填，且不得重复。",
                         },
                         "count": {
                             "type": "integer",
@@ -676,20 +844,18 @@ class RunTools:
     # 将声明转换为 SDK FunctionTool；这里的 handler 是模型调用工具时真正执行的回调。
     def functions(self, allow_artifacts: bool = True) -> list[FunctionTool]:
         registered = []
-        for name, description, schema in self.definitions(allow_artifacts):
-            # tool_name=name 用默认参数捕获当前工具名，避免循环闭包全部指向最后一个工具。
-            async def handler(context, arguments: str, tool_name=name):
-                values = json.loads(arguments)
-                # Validate optional/non-strict JSON schemas before tool dispatch.
-                from jsonschema import ValidationError, validate
 
-                spec = next(s for n, _, s in self.definitions(allow_artifacts) if n == tool_name)
-                try:
-                    # 非严格 Schema 模式仍在服务端校验，参数不合法时不进入真实工具调用。
-                    validate(values, self.json_schema(spec))
-                except ValidationError:
-                    return json.dumps({"error": "工具参数不符合 Schema，请修正后重试。"})
-                return json.dumps(await self.invoke(tool_name, values), ensure_ascii=False)
+        def search_enabled(context, agent):
+            return not self.search_closed
+
+        def delegation_enabled(context, agent):
+            return not self.request.stop_research
+
+        for name, description, schema in self.definitions(allow_artifacts):
+            # 参数解析与校验统一进入工具轨迹，失败结果可由模型在下一轮修正。
+            async def handler(context, arguments: str, tool_name=name, spec=schema):
+                result = await self.invoke(tool_name, arguments, schema=spec)
+                return json.dumps(result, ensure_ascii=False)
 
             registered.append(
                 FunctionTool(
@@ -698,6 +864,11 @@ class RunTools:
                     params_json_schema=self.json_schema(schema),
                     on_invoke_tool=handler,
                     strict_json_schema=False,
+                    is_enabled=(
+                        search_enabled if name in SEARCH_TOOLS or name == "finish_search"
+                        else delegation_enabled if name == "delegate_task"
+                        else True
+                    ),
                 )
             )
         return registered

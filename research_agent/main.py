@@ -28,6 +28,7 @@ def create_app(settings: Settings | None = None, runner=None) -> FastAPI:
 
         restore_upload_extensions(settings, sessions)
         app.state.jobs.recover()
+        app.state.jobs.start("scratch-maintenance", app.state.jobs.maintain_scratch())
         yield
         await app.state.jobs.close()
         engine.dispose()

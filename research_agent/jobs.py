@@ -24,6 +24,7 @@ from research_agent.models import (
     RunEvent,
 )
 from research_agent.retrieval import KnowledgeStore
+from research_agent.scratch import prune_scratch
 from research_agent.word import DOCX_MEDIA_TYPE, MAX_ARTIFACT_CHARS, decode_docx
 
 logger = logging.getLogger(__name__)
@@ -79,6 +80,28 @@ class JobManager:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+    def clean_scratch(self):
+        with self.sessions() as db:
+            rows = db.execute(
+                select(Run.user_id, Run.conversation_id).where(
+                    Run.status.in_(["queued", "running", "waiting"])
+                )
+            )
+            active = {(user_id, conversation_id) for user_id, conversation_id in rows}
+        return prune_scratch(
+            self.settings.data_dir.resolve() / "workspaces",
+            self.settings.scratch_retention_days,
+            active,
+        )
+
+    async def maintain_scratch(self):
+        while True:
+            try:
+                self.clean_scratch()
+            except Exception as exc:
+                logger.warning("Scratch cleanup failed: %s", type(exc).__name__)
+            await asyncio.sleep(3600)
 
     def emit(self, run_id: str, event: dict):
         from datetime import datetime, timezone
@@ -307,6 +330,8 @@ class JobManager:
         name = Path(str(event.get("name", "result.txt")).replace("\\", "/")).name[:240]
         media_type = "image/svg+xml" if name.lower().endswith(".svg") else "text/plain"
         preview_url = None
+        if name.lower().endswith(".html"):
+            media_type = "text/html"
         if name.lower().endswith(".docx"):
             decode_docx(content)
             media_type = DOCX_MEDIA_TYPE

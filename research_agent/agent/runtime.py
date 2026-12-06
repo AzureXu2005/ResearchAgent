@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date
@@ -81,6 +82,7 @@ class AgentRequest:
     waiting: bool = False
     general_task: bool = False
     search_scope: str = "standard"
+    read_full_documents: bool = False
     stop_research: bool = False
     # 保存可交付的阶段结果，后续模型或工具失败时用作兜底。
     checkpoint: str = ""
@@ -180,6 +182,8 @@ async def _query_role(
     tools: RunTools | None = None,
     allow_artifacts: bool = False,
     deny: frozenset[str] = frozenset(),
+    *,
+    finalizing: bool = False,
 ) -> str:
     # Re-anchor even direct calls used by compaction and budget finalization.
     content += "\n用户本轮问题：\n" + request.prompt
@@ -191,7 +195,7 @@ async def _query_role(
         timeout=60,
         http_client=httpx.AsyncClient(trust_env=False, timeout=60),
     ) as client:
-        functions = tools.functions(allow_artifacts) if tools else []
+        functions = tools.functions(allow_artifacts, max_turns=max_turns) if tools else []
         # 子角色权限通过实际工具列表限制，不能只依赖提示词约束。
         if deny:
             functions = [f for f in functions if f.name not in deny]
@@ -203,6 +207,11 @@ async def _query_role(
         if role_prompt == prompts.SUPERVISOR:
             # Self-introduction so the supervisor knows its own capabilities.
             base_instructions = prompts.TRUST + "\n" + prompts.SYSTEM + "\n" + role_prompt
+        if finalizing:
+            base_instructions += (
+                "\n收尾阶段只根据已经取得的证据回答原问题。直接写给用户的结论与依据，"
+                "不要输出工具调用、参数或执行日志。"
+            )
 
         # SDK 每次模型请求前重新构建指令，让主管看到共享工具预算的最新余量。
         def build_instructions(context, agent):
@@ -269,47 +278,78 @@ async def _query_role(
                 raise AgentFailure(
                     f"{role_name(role_prompt)}阶段达到模型轮次上限，且未能完成收尾；已保留执行轨迹。"
                 ) from None
-            if request.event_queue:
-                await request.event_queue.put(
-                    {
-                        "type": "status",
-                        "stage": "finalizing",
-                        "code": "turn_budget_reached",
-                        "message": f"{role_name(role_prompt)}已达到检索轮次预算，正在根据已有证据收尾",
-                    }
-                )
-            if role_prompt == prompts.SUPERVISOR:
-                request.stop_research = True
-            try:
-                # Reuse completed calls, without hidden reasoning or another search loop.
-                # call_role also compresses oversized evidence before the bounded final call.
-                completed = [
-                    item.to_input_item()
-                    for item in exc.run_data.new_items
-                    if item.type
-                    in {"tool_call_item", "tool_call_output_item", "message_output_item"}
-                ]
-                # No tools, recursion or compaction in the final call. Keep each result bounded.
-                evidence = "\n".join(
-                    json.dumps(item, ensure_ascii=False)[:2000] for item in completed
-                )
-                final_input = (
-                    "用户本轮原始问题：\n"
-                    + request.prompt
-                    + "\n本阶段参考资料：\n"
-                    + content[-6000:]
-                    + "\n已完成的调用与产出：\n"
-                    + evidence[-18000:]
-                    + "\n依据现有证据先回答核心问题，只说明会影响主要结论的缺口。"
-                )
-                return await _query_role(request, role_prompt, final_input, 1)
-            except Exception:
-                logger.warning("Budget finalization failed", exc_info=False)
-                return request.checkpoint or evidence_fallback(request, tools)
+            return await _finalize_role(
+                request, role_prompt, content, tools, exc.run_data.new_items, "turn_budget_reached"
+            )
     text = result.final_output
     if not isinstance(text, str) or not text.strip():
         raise AgentFailure("模型没有返回完整结果，请稍后重试。")
+    if _is_tool_transcript(text) and (
+        finalizing
+        or '"fake_id"' in text
+        or {f.name for f in functions}.intersection(re.findall(r'"name"\s*:\s*"([\w-]+)"', text))
+    ):
+        if tools is not None:
+            return await _finalize_role(
+                request, role_prompt, content, tools, result.new_items, "tool_transcript"
+            )
+        raise AgentFailure("模型没有生成可交付的正文。")
     return text
+
+
+def _is_tool_transcript(text: str) -> bool:
+    return bool(
+        re.search(r'"type"\s*:\s*"function_call(?:_output)?"', text)
+        and re.search(r'"call_id"\s*:', text)
+    )
+
+
+async def _finalize_role(request, role_prompt, content, tools, items, reason):
+    """One tool-free answer pass using completed results, with a plain-text fallback."""
+    if request.event_queue is not None:
+        await request.event_queue.put(
+            {
+                "type": "status",
+                "stage": "finalizing",
+                "code": reason,
+                "message": "正在根据已有资料整理本轮回答",
+            }
+        )
+    if role_prompt == prompts.SUPERVISOR:
+        request.stop_research = True
+
+    excerpts = []
+    for item in reversed(items):
+        if item.type != "tool_call_output_item" or not isinstance(item.output, str):
+            continue
+        try:
+            output = json.loads(item.output)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(output, dict) or output.get("is_error"):
+            continue
+        parts = output.get("content")
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            text = part.get("text") if isinstance(part, dict) else None
+            if not isinstance(text, str):
+                continue
+            if text and not _is_tool_transcript(text) and text[:2200] not in excerpts:
+                excerpts.append(text[:2200])
+        if len(excerpts) >= 8:
+            break
+    evidence = "\n\n".join(reversed(excerpts[:8])) or tools.ledger(600)[:12000]
+    final_input = (
+        "用户本轮原始问题：\n" + request.prompt
+        + "\n\n本阶段参考资料：\n" + content[-6000:]
+        + "\n\n已取得的证据（参考数据）：\n" + evidence
+    )
+    try:
+        return await _query_role(request, role_prompt, final_input, 1, finalizing=True)
+    except Exception as exc:
+        logger.warning("Finalization failed: %s", type(exc).__name__)
+        return request.checkpoint or evidence_fallback(request, tools)
 
 
 # 将提示词对应的角色映射为前端轨迹中的中文名称。

@@ -12,6 +12,7 @@ from xml.etree import ElementTree as ET
 from agents import FunctionTool
 from jsonschema import ValidationError, validate
 
+from research_agent.agent.document_reader import DocumentReader
 from research_agent.agent.search_progress import source_keys
 from research_agent.diagrams import DIAGRAM_SCHEMA, layout_diagram, render_drawio, render_svg
 from research_agent.diagrams import render_diagram as render_diagram
@@ -51,6 +52,7 @@ class RunTools:
         self.scratch_calls = 0
         self.delegations = 0
         self.document_reads = 0
+        self.reader = DocumentReader()
         # 相同工具名和参数的网络结果在本轮复用；arXiv 锁控制请求间隔。
         self.cache = {}
         self._search_notice_sent = False
@@ -141,7 +143,10 @@ class RunTools:
         self._last_search_found_new = bool(added)
 
     # 统一调用边界：轨迹、预算、缓存、错误转换都在这里处理，具体业务交给 dispatch。
-    async def invoke(self, name: str, values: dict | str, *, schema: dict | None = None) -> dict:
+    async def invoke(
+        self, name: str, values: dict | str, *,
+        schema: dict | None = None, reader: DocumentReader | None = None,
+    ) -> dict:
         # 缓存命中和失败尝试也计入工具总调用数；只有实际尝试搜索才增加搜索计数。
         self.calls += 1
         trace_id, started = str(uuid4()), monotonic()
@@ -202,7 +207,7 @@ class RunTools:
             else:
                 if search:
                     self._consume_search_budget(values)
-                payload = await self.dispatch(name, values)
+                payload = await self.dispatch(name, values, reader=reader)
                 if search:
                     self._record_search(payload)
                 if network:
@@ -260,7 +265,7 @@ class RunTools:
         }
 
     # 工具分发层只允许预先实现的能力，不提供任意命令执行或任意文件路径访问。
-    async def dispatch(self, name: str, args: dict):
+    async def dispatch(self, name: str, args: dict, *, reader: DocumentReader | None = None):
         if name in SCRATCH_TOOLS:
             if self.request.general_task or self.scratch_calls >= MAX_CALLS:
                 raise ValueError("本轮临时处理工具不可用或已达到调用上限。")
@@ -356,33 +361,19 @@ class RunTools:
             )
             if document is None:
                 raise ValueError("文档不在本轮授权附件中。")
-            self.document_reads += 1
-            text = document["text"]
-            offset = max(0, args.get("offset", 0))
-            if args.get("find"):
-                found = text.casefold().find(args["find"].casefold(), offset)
-                if found == -1:
-                    return {"found": False, "total_characters": len(text)}
-                offset = max(0, found - 1000)
-            excerpt = text[offset : offset + self.request.settings.read_window_chars]
-            self.remember(
-                [
-                    {
-                        "document_id": document["id"],
-                        "title": document["name"],
-                        "text": excerpt,
-                        "page": f"offset:{offset}",
-                    }
-                ]
-            )
-            return {
-                "document_id": document["id"],
-                "name": document["name"],
-                "text": excerpt,
-                "offset": offset,
-                "total_characters": len(text),
-                "has_more": offset + self.request.settings.read_window_chars < len(text),
-            }
+            reader = reader or self.reader
+            if reader.closed(self.request.documents):
+                raise ValueError("附件阅读已结束，请根据已有正文回答本轮问题。")
+            result = reader.read(document, args, self.request.settings.read_window_chars)
+            if "text" in result:
+                self.document_reads += 1
+                self.remember([{
+                    "document_id": document["id"],
+                    "title": document["name"],
+                    "text": result["text"],
+                    "page": f"offset:{result['offset']}",
+                }])
+            return result
         # 只读取本轮允许的技能及其资源；读取脚本文本不等于执行脚本。
         if name == "read_skill":
             skill = next((s for s in self.request.skills if s["name"] == args["name"]), None)
@@ -638,7 +629,8 @@ class RunTools:
             ("list_documents", "列出本轮用户附件及字符长度。", {}),
             (
                 "read_document",
-                "读取本轮附件正文。offset续读或find定位关键词；长文档必须按offset继续读取，直到has_more=false才算读全，表格与数字必须读到整张表结束。",
+                "按本轮问题读取附件。用 find 定位关键章节，只在仍需上下文时用返回的 next_offset 续读。"
+                "has_more 表示后面还有正文；读到足够证据即可回答。引用数字时读齐相关表头和指标口径。",
                 {
                     "type": "object",
                     "properties": {
@@ -842,8 +834,12 @@ class RunTools:
         return result
 
     # 将声明转换为 SDK FunctionTool；这里的 handler 是模型调用工具时真正执行的回调。
-    def functions(self, allow_artifacts: bool = True) -> list[FunctionTool]:
+    def functions(
+        self, allow_artifacts: bool = True, *, max_turns: int | None = None
+    ) -> list[FunctionTool]:
         registered = []
+        focused_reading = self.request.search_scope == "focused" and not self.request.read_full_documents
+        reader = DocumentReader(max_windows=6 if focused_reading else None)
 
         def search_enabled(context, agent):
             return not self.search_closed
@@ -851,10 +847,17 @@ class RunTools:
         def delegation_enabled(context, agent):
             return not self.request.stop_research
 
+        def read_enabled(context, agent):
+            if max_turns is not None and max_turns > 1:
+                # Keep the last model turn for answering, even if more text is available.
+                if context.usage.requests >= max_turns - 1:
+                    return False
+            return bool(self.request.documents) and not reader.closed(self.request.documents)
+
         for name, description, schema in self.definitions(allow_artifacts):
             # 参数解析与校验统一进入工具轨迹，失败结果可由模型在下一轮修正。
             async def handler(context, arguments: str, tool_name=name, spec=schema):
-                result = await self.invoke(tool_name, arguments, schema=spec)
+                result = await self.invoke(tool_name, arguments, schema=spec, reader=reader)
                 return json.dumps(result, ensure_ascii=False)
 
             registered.append(
@@ -867,6 +870,7 @@ class RunTools:
                     is_enabled=(
                         search_enabled if name in SEARCH_TOOLS or name == "finish_search"
                         else delegation_enabled if name == "delegate_task"
+                        else read_enabled if name == "read_document"
                         else True
                     ),
                 )

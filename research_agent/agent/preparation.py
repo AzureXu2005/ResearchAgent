@@ -36,6 +36,7 @@ async def prepare_skills(request, tools, context, call_role):
         scope = routing.get("search_scope")
         if scope in ("focused", "standard", "broad"):
             request.search_scope = scope
+        request.read_full_documents = routing.get("read_full_documents") is True
         needs_diagram = routing.get("diagram") is True
         selections = routing.get("skills", [])
         if not isinstance(selections, list):

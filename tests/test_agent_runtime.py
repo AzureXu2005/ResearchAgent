@@ -269,8 +269,9 @@ async def test_real_openai_runner_uses_deepseek_chat_and_executes_function(
         else:
             if max_turns == 1:
                 assert not body.get("tools")
-                assert "function_call_output" in json.dumps(body["messages"])
-                assert "list_documents" in json.dumps(body["messages"])
+                assert "function_call_output" not in json.dumps(body["messages"])
+                assert "call_1" not in json.dumps(body["messages"])
+                assert "[]" in json.dumps(body["messages"])
                 assert "List" in json.dumps(body["messages"])
             else:
                 assert any(m["role"] == "tool" for m in body["messages"])
@@ -509,8 +510,87 @@ async def test_read_window_is_configurable(request_data):
     result = await tools.dispatch("read_document", {"document_id": "mine"})
     assert len(result["text"]) == 100
     assert result["has_more"] is True
-    result = await tools.dispatch("read_document", {"document_id": "mine", "offset": 100})
+    assert result["next_offset"] == 100
+    result = await tools.dispatch("read_document", {"document_id": "mine", "offset": 25})
     assert result["offset"] == 100
+    assert result["next_offset"] == 200
+
+
+async def test_unproductive_document_reads_close_only_the_current_role(request_data):
+    request_data.documents = [{"id": "mine", "name": "paper.txt", "text": "Results and discussion"}]
+    tools = RunTools(request_data, asyncio.Queue())
+    read = next(tool for tool in tools.functions() if tool.name == "read_document")
+    for query in ("missing", "not here", "no match"):
+        result = await read.on_invoke_tool(None, json.dumps({"document_id": "mine", "find": query}))
+        assert '"found": false' in json.loads(result)["content"][0]["text"]
+    assert not read.is_enabled(None, None)
+    retry = await read.on_invoke_tool(None, '{"document_id":"mine"}')
+    assert json.loads(retry)["is_error"]
+    reviewer_read = next(tool for tool in tools.functions() if tool.name == "read_document")
+    assert reviewer_read.is_enabled(None, None)
+    result = await reviewer_read.on_invoke_tool(None, '{"document_id":"mine"}')
+    assert "Results and discussion" in result
+    assert not reviewer_read.is_enabled(None, None)
+
+
+@pytest.mark.parametrize("read_full_documents", [False, True])
+async def test_focused_reads_stop_after_six_new_windows_unless_full_read_requested(
+    request_data, read_full_documents
+):
+    request_data.search_scope = "focused"
+    request_data.read_full_documents = read_full_documents
+    request_data.settings.read_window_chars = 1000
+    request_data.documents = [{"id": "mine", "name": "paper.txt", "text": "a" * 8000}]
+    tools = RunTools(request_data, asyncio.Queue())
+    read = next(tool for tool in tools.functions() if tool.name == "read_document")
+    for offset in range(0, 6000, 1000):
+        result = await read.on_invoke_tool(
+            None, json.dumps({"document_id": "mine", "offset": offset})
+        )
+        assert not json.loads(result)["is_error"]
+    assert read.is_enabled(None, None) == read_full_documents
+
+
+@pytest.mark.parametrize("finalizer_echoes_trace", [False, True])
+async def test_internal_tool_transcript_is_not_delivered_as_an_answer(
+    request_data, monkeypatch, finalizer_echoes_trace
+):
+    from types import SimpleNamespace
+
+    from research_agent.agent import prompts
+
+    request_data.checkpoint = "已取得的论文依据。"
+    raw = json.dumps({
+        "type": "function_call", "id": "fake_id", "call_id": "call_00_read16000",
+        "arguments": '{"offset":16000}', "name": "read_document",
+    })
+    trace = raw + "\n\n" + raw
+    calls = []
+
+    async def run(agent, **kwargs):
+        calls.append((agent, kwargs))
+        if len(calls) == 1:
+            return SimpleNamespace(final_output=trace, new_items=[
+                SimpleNamespace(type="tool_call_item", output=raw),
+                SimpleNamespace(
+                    type="tool_call_output_item",
+                    output=json.dumps(RunTools.result({"text": "已读论文正文。"}), ensure_ascii=False),
+                ),
+            ])
+        return SimpleNamespace(final_output=trace if finalizer_echoes_trace else "结合论文的研究建议。")
+
+    monkeypatch.setattr("research_agent.agent.runtime.Runner.run", run)
+    output = await _query_role(
+        request_data, prompts.SUPERVISOR, "附件及研究问题", 5,
+        RunTools(request_data, asyncio.Queue()),
+    )
+    assert len(calls) == 2
+    final_agent, final_args = calls[-1]
+    assert not final_agent.tools
+    assert "已读论文正文" in final_args["input"]
+    assert "call_00_read16000" not in final_args["input"]
+    assert "fake_id" not in output
+    assert output == ("已取得的论文依据。" if finalizer_echoes_trace else "结合论文的研究建议。")
 
 
 async def test_search_count_cache_and_soft_stop(request_data, monkeypatch):

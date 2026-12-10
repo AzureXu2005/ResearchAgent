@@ -936,6 +936,99 @@ async def test_internal_tool_transcript_is_not_delivered_as_an_answer(
     assert output == ("已取得的论文依据。" if finalizer_echoes_trace else "结合论文的研究建议。")
 
 
+_DSML_RESPONSE = (
+    '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="read_source">'
+    '<｜｜DSML｜｜ parameter name="document_id" string="true">paper</｜｜DSML｜｜ parameter>'
+    '</｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>'
+)
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_supervisor_recovers_dsml_in_final_answer_without_replaying_it(
+    request_data, monkeypatch, recovers,
+):
+    from types import SimpleNamespace
+
+    from research_agent.agent import prompts, runtime
+
+    attempts = []
+
+    async def run(agent, **kwargs):
+        attempts.append(agent.model_settings.extra_body["thinking"]["type"])
+        assert not agent.tools
+        assert "｜｜DSML｜｜" not in kwargs["input"]
+        text = "两篇论文的结论与证据。" if len(attempts) == 2 and recovers else _DSML_RESPONSE
+        return SimpleNamespace(final_output=text, new_items=[])
+
+    monkeypatch.setattr(runtime.Runner, "run", run)
+    if recovers:
+        assert await _query_role(
+            request_data, prompts.SUPERVISOR, "两篇 PDF 的有效证据", 1,
+        ) == "两篇论文的结论与证据。"
+    else:
+        with pytest.raises(runtime.AgentFailure, match="未能生成有效答复"):
+            await _query_role(request_data, prompts.SUPERVISOR, "两篇 PDF 的有效证据", 1)
+    assert attempts == ["enabled", "disabled"]
+
+
+async def test_tool_role_recovery_keeps_real_document_evidence(request_data, monkeypatch):
+    import httpx
+    from openai import AsyncOpenAI
+
+    from research_agent.agent import prompts, runtime
+
+    request_data.documents = [{"id": "paper", "name": "论文.pdf", "text": "来自论文的有效证据"}]
+    tools = RunTools(request_data, asyncio.Queue())
+    calls = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        message = {"role": "assistant", "content": None}
+        finish = "stop"
+        if len(calls) == 1:
+            message["tool_calls"] = [{
+                "id": "read_1", "type": "function",
+                "function": {"name": "read_document", "arguments": '{"document_id":"paper"}'},
+            }]
+            finish = "tool_calls"
+        elif len(calls) == 2:
+            message["content"] = _DSML_RESPONSE
+        else:
+            contents = json.dumps(body["messages"], ensure_ascii=False)
+            assert "来自论文的有效证据" in contents and "｜｜DSML｜｜" not in contents
+            assert any(tool["function"]["name"] == "read_document" for tool in body["tools"])
+            message["content"] = "根据论文原文完成分析。"
+        return httpx.Response(200, json={
+            "id": "chat-dsml-test", "object": "chat.completion", "created": 1,
+            "model": "deepseek-flash",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        })
+
+    def client_factory(**kwargs):
+        kwargs["http_client"] = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        return AsyncOpenAI(**kwargs)
+
+    monkeypatch.setattr(runtime, "AsyncOpenAI", client_factory)
+    assert await _query_role(
+        request_data, prompts.DEEP_ANALYSIS, "阅读附件", 4, tools,
+    ) == "根据论文原文完成分析。"
+    assert len(calls) == 3 and tools.document_reads == 1
+
+
+async def test_persisted_dsml_assistant_message_does_not_enter_followup_context(request_data):
+    request_data.history = [
+        {"role": "user", "content": "分别介绍两篇论文"},
+        {"role": "assistant", "content": _DSML_RESPONSE},
+        {"role": "assistant", "content": "已经确认的数据来自公开实验。"},
+    ]
+    context = await context_for(request_data, asyncio.Queue())
+    assert "分别介绍两篇论文" in context and "已经确认的数据来自公开实验" in context
+    assert "｜｜DSML｜｜" not in context
+    assert request_data.history[1]["content"] == _DSML_RESPONSE
+
+
 async def test_search_previews_keep_research_evidence_available_locally(request_data, monkeypatch):
     tools = RunTools(request_data, asyncio.Queue())
     text = "a" * 1500 + "关键实验数字是 85.78。" + "z" * 8500

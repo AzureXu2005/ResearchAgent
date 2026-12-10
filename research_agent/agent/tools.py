@@ -831,7 +831,7 @@ class RunTools:
             ),
             (
                 "read_source",
-                "按来源编号读取本轮搜索已取得的正文片段；可用 next_offset 续读，无需重新联网。",
+                "按账本中的 source_id（如 S1）读取已取得的正文片段。附件的 document_id 请用 read_document。",
                 {
                     "type": "object",
                     "properties": {

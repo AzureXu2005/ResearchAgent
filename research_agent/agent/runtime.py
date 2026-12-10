@@ -6,8 +6,9 @@ import json
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
+from html import unescape
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
@@ -55,6 +56,14 @@ THINKING_ROLES = {
 }
 MAX_PLAN_STEPS = 6
 USER_QUESTION = "\n用户本轮原始问题（回答目标）：\n"
+DSML_TAG = re.compile(
+    r"<\s*/?\s*(?:[|｜]\s*){1,2}DSML\s*(?:[|｜]\s*){1,2}(?:function_calls?|calls?|invoke|parameter)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_dsml(text: str) -> bool:
+    return DSML_TAG.search(unescape(text)) is not None
 
 
 # 一轮请求的共享状态：身份、问题、资料、配置与回调由调用方注入，主管和子 Agent 共用。
@@ -258,6 +267,7 @@ async def _query_role(
                 "\n初始预算位于输入末尾，工具返回的 budget 会更新剩余次数。"
                 "备用检索只用于会改变答案的证据缺口，必须填写 evidence_gap。"
                 "read_document 返回 reading_closed 时结束附件读取，使用已读证据完成产出，指出仍缺的证据。"
+                "阅读用户附件用 read_document 的 document_id；read_source 只接收账本里的 source_id（如 S1）。"
                 "只剩最后一轮模型调用时根据已取得的证据收尾。"
             )
             input_content += "\n[初始预算] " + json.dumps(tools.budget(max_turns), ensure_ascii=False)
@@ -279,26 +289,71 @@ async def _query_role(
             ),
             tools=functions,
         )
-        try:
-            # max_turns 限制模型交互轮次，不等同于搜索次数或工具调用总数。
-            result = await Runner.run(
-                agent,
-                input=input_content,
-                max_turns=max_turns,
-                run_config=RunConfig(tracing_disabled=True),
-            )
-        # 达到轮次上限后保留已执行结果，转为一次无工具收尾；失败则返回检查点或证据节选。
-        except MaxTurnsExceeded as exc:
-            if not tools or not exc.run_data:
-                raise AgentFailure(
-                    f"{role_name(role_prompt)}阶段达到模型轮次上限，且未能完成收尾；已保留执行轨迹。"
-                ) from None
-            return await _finalize_role(
-                request, role_prompt, content, tools, exc.run_data.new_items, "turn_budget_reached"
+        prior_items = []
+        run_input = input_content
+        turns = max_turns
+        for attempt in range(2):
+            try:
+                result = await Runner.run(
+                    agent, input=run_input, max_turns=turns,
+                    run_config=RunConfig(tracing_disabled=True),
+                )
+            except MaxTurnsExceeded as exc:
+                if not tools or not exc.run_data:
+                    raise AgentFailure(
+                        f"{role_name(role_prompt)}阶段达到模型轮次上限，且未能完成收尾；已保留执行轨迹。"
+                    ) from None
+                return await _finalize_role(
+                    request, role_prompt, content, tools,
+                    [*prior_items, *exc.run_data.new_items], "turn_budget_reached",
+                )
+            except Exception as exc:
+                if not attempt:
+                    raise
+                logger.warning("Tool-protocol recovery failed: %s", type(exc).__name__)
+                break
+            if not isinstance(result.final_output, str) or not _is_dsml(result.final_output):
+                break
+            if attempt:
+                break
+            usage = getattr(getattr(result, "context_wrapper", None), "usage", None)
+            turns = min(4, max_turns - max(1, getattr(usage, "requests", 1))) if functions else 1
+            if turns < 1:
+                break
+            logger.warning("Recovering model tool-protocol text in %s", role_name(role_prompt))
+            if request.event_queue is not None:
+                await request.event_queue.put({
+                    "type": "status", "stage": "finalizing", "code": "tool_protocol_text",
+                    "message": "检测到模型误输出工具协议，正在恢复本轮任务",
+                })
+            if functions:
+                prior_items = [
+                    item for item in result.new_items
+                    if item.type in {"tool_call_item", "tool_call_output_item"}
+                ]
+                if prior_items:
+                    run_input = [
+                        {"role": "user", "content": input_content},
+                        *(item.to_input_item() for item in prior_items),
+                    ]
+            agent = agent.clone(
+                instructions=base_instructions + (
+                    "\n如需工具，通过本次请求声明的结构化工具接口执行。"
+                    if functions else "\n根据已有材料完成当前角色要求的输出。"
+                ) + "不得把内部工具协议、工具参数或执行日志写入输出。",
+                model_settings=replace(
+                    agent.model_settings, temperature=request.settings.agent_temperature,
+                    extra_body={"thinking": {"type": "disabled"}},
+                ),
             )
     text = result.final_output
     if not isinstance(text, str) or not text.strip():
         raise AgentFailure("模型没有返回完整结果，请稍后重试。")
+    if _is_dsml(text):
+        items = [*prior_items, *result.new_items]
+        if tools and (tools.sources or any(item.type == "tool_call_output_item" for item in items)):
+            return await _finalize_role(request, role_prompt, content, tools, items, "tool_protocol_text")
+        raise AgentFailure("模型返回了工具协议文本，未能生成有效答复。已保留本轮研究进度。")
     if _is_tool_transcript(text) and (
         finalizing
         or '"fake_id"' in text
@@ -306,7 +361,7 @@ async def _query_role(
     ):
         if tools is not None:
             return await _finalize_role(
-                request, role_prompt, content, tools, result.new_items, "tool_transcript"
+                request, role_prompt, content, tools, [*prior_items, *result.new_items], "tool_transcript"
             )
         raise AgentFailure("模型没有生成可交付的正文。")
     return text
@@ -350,7 +405,7 @@ async def _finalize_role(request, role_prompt, content, tools, items, reason):
             text = part.get("text") if isinstance(part, dict) else None
             if not isinstance(text, str):
                 continue
-            if text and not _is_tool_transcript(text) and text[:2200] not in excerpts:
+            if text and not _is_dsml(text) and not _is_tool_transcript(text) and text[:2200] not in excerpts:
                 excerpts.append(text[:2200])
         if len(excerpts) >= 8:
             break
@@ -390,8 +445,12 @@ def role_name(prompt: str) -> str:
 
 # 组装本轮输入：历史摘要、近期原文、长期偏好、技能/附件目录及相关会话笔记。
 async def context_for(request: AgentRequest, queue: asyncio.Queue) -> str:
-    history = request.history
-    summary = request.summary
+    history = [
+        {**message, "content": "上一轮模型误输出工具协议，尚无有效答复。"}
+        if message["role"] == "assistant" and _is_dsml(message["content"]) else message
+        for message in request.history
+    ]
+    summary = request.summary if not _is_dsml(request.summary) else ""
     budget = max(12000, request.settings.context_budget_chars)
     serialized = json.dumps(history, ensure_ascii=False)
     if len(serialized) + len(summary) > budget // 2 and history:
@@ -444,7 +503,7 @@ async def context_for(request: AgentRequest, queue: asyncio.Queue) -> str:
                 "type": n.get("type", "fact"),
                 "evidence": str(n.get("evidence", ""))[:150],
             }
-            for n in notes
+            for n in notes if not _is_dsml(n["content"]) and not _is_dsml(str(n.get("evidence", "")))
         ],
     }
     return (
@@ -709,6 +768,14 @@ def start_task(request: AgentRequest, tools: RunTools, needs_diagram: bool, need
             owned_documents = request.restore_resources(task)
         if request.task_relation == "revise":
             task.reports = [{**report, "status": "needs_review"} for report in task.reports]
+        repaired = []
+        for report in task.reports:
+            if _is_dsml(report["result"]):
+                report["result"] = "此前模型误输出工具协议，待重新验证。"
+                report["status"] = "blocked"
+                repaired.append(plan_step(report.get("assignment", report["step"])))
+        if repaired:
+            task.pending = unique_steps(task.pending + repaired)
         if request.task_relation == "continue":
             for key in ("search_scope", "recommendations", "linked_clues"):
                 if key in task.profile:
@@ -806,6 +873,8 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
 
 
 async def deliver_answer(tools: RunTools, answer: str, needs_word: bool):
+    if _is_dsml(answer):
+        raise AgentFailure("模型未生成有效答复。已保留研究进度，可继续执行。")
     queue = tools.queue
     await queue.put({"type": "delta", "text": answer})
     if needs_word and answer.strip():
@@ -874,7 +943,7 @@ async def run_agent(request: AgentRequest) -> AsyncIterator[dict]:
         except Exception as exc:
             logger.warning("Agent failure: %s", type(exc).__name__)
             # 有阶段结果就交付并说明未完成部分；完全没有证据时才输出错误说明。
-            if request.checkpoint:
+            if request.checkpoint and not _is_dsml(request.checkpoint):
                 await queue.put(
                     {
                         "type": "delta",

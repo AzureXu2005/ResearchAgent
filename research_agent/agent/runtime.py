@@ -28,7 +28,9 @@ from openai import AsyncOpenAI
 from research_agent.agent import prompts
 from research_agent.agent.context_store import NOTE_TYPES, append_notes, load_relevant_notes
 from research_agent.agent.document_reader import DocumentReader
+from research_agent.agent.plan import PlanStep, plan_step, unique_steps
 from research_agent.agent.preparation import clean_json, ensure_diagram, prepare_skills
+from research_agent.agent.task_state import TaskState, resume_requested
 from research_agent.agent.tools import RunTools
 from research_agent.api_usage import chat_usage_hooks
 from research_agent.config import Settings
@@ -74,12 +76,23 @@ class AgentRequest:
     knowledge_search: Callable[[str], Awaitable[list[dict]]]
     ask_user: Callable[[dict], Awaitable[str]] | None = None
     remember: Callable[[list[dict]], Awaitable[int]] | None = None
+    previous_task: TaskState | None = None
+    task: TaskState | None = None
+    persist_task: Callable[[TaskState], None] | None = None
+    restore_resources: Callable[[TaskState], set[str]] | None = None
+    task_relation: str = "new"
+    resume_task: bool = False
+    task_finished: bool = False
+    document_ids: list[str] = field(default_factory=list)
+    skill_ids: list[str] = field(default_factory=list)
+    disabled_builtin_skill_ids: list[str] = field(default_factory=list)
     # waiting 供外层计时器排除人机交互等待；stop_research 阻止新增联网调用。
     waiting: bool = False
     general_task: bool = False
     recommendations: bool = False
     linked_clues: bool = False
     search_scope: str = "standard"
+    preferred_assignee: str = "supervisor"
     read_full_documents: bool = False
     stop_research: bool = False
     # 保存可交付的阶段结果，后续模型或工具失败时用作兜底。
@@ -120,6 +133,7 @@ async def call_role(
             }
         )
     budget = max(12000, request.settings.context_budget_chars)
+    question = USER_QUESTION + request.prompt
     if len(content) > budget:
         if tools:
             await tools.queue.put(
@@ -141,7 +155,11 @@ async def call_role(
         except Exception:
             content = selected
         content = content[: budget - 2000]
-    question = USER_QUESTION + request.prompt
+        if request.task and role_prompt not in {prompts.MEMORY, prompts.CONTEXT_NOTE, prompts.COMPACTOR}:
+            saved = "\n保存的任务要求与待办：\n" + json.dumps(
+                request.task.context(compact=True), ensure_ascii=False,
+            )
+            content = content[:max(0, budget - len(saved) - len(question))] + saved
     if not content.endswith(question):
         content += question
     try:
@@ -239,6 +257,7 @@ async def _query_role(
             base_instructions += (
                 "\n初始预算位于输入末尾，工具返回的 budget 会更新剩余次数。"
                 "备用检索只用于会改变答案的证据缺口，必须填写 evidence_gap。"
+                "read_document 返回 reading_closed 时结束附件读取，使用已读证据完成产出，指出仍缺的证据。"
                 "只剩最后一轮模型调用时根据已取得的证据收尾。"
             )
             input_content += "\n[初始预算] " + json.dumps(tools.budget(max_turns), ensure_ascii=False)
@@ -438,17 +457,18 @@ async def context_for(request: AgentRequest, queue: asyncio.Queue) -> str:
 async def revise_plan(
     request: AgentRequest,
     context: str,
-    pending: list[str],
+    pending: list[PlanStep],
     reports: list[dict],
     slots: int,
     tools: RunTools,
-) -> list[str]:
+) -> list[PlanStep]:
     state = {
         "remaining_steps": pending,
         "attempted_steps": reports,
         "available_step_slots": slots,
         "supervisor_searches_left": max(0, tools.search_limit - tools.search_calls),
         "delegations_left": max(0, request.settings.agent_delegation_limit - tools.delegations),
+        "preferred_evidence_assignee": request.preferred_assignee,
         "artifacts": [item["name"] for item in tools.artifacts],
     }
     if reports:
@@ -459,25 +479,22 @@ async def revise_plan(
             context + "\n计划及执行记录：\n" + json.dumps(state, ensure_ascii=False),
             1,
         )
-        return plan_steps(json.loads(clean_json(raw))["steps"], reports, slots)
+        completed_history = request.task.reports if request.task else reports
+        return plan_steps(json.loads(clean_json(raw))["steps"], completed_history, slots)
     except Exception as exc:
         logger.warning("Research planning failed: %s", type(exc).__name__)
         return pending[:slots]
 
 
-def plan_steps(steps, reports: list[dict], slots: int) -> list[str]:
-    if not isinstance(steps, list) or any(
-        not isinstance(step, str) or not 1 <= len(step.strip()) <= 600 for step in steps
-    ):
+def plan_steps(steps, reports: list[dict], slots: int) -> list[PlanStep]:
+    if not isinstance(steps, list):
         raise ValueError("Invalid plan")
-    seen = {report["step"].casefold() for report in reports}
-    result = []
-    for step in steps:
-        step = step.strip()
-        if step.casefold() not in seen:
-            result.append(step)
-            seen.add(step.casefold())
-    return result[:slots]
+    latest = {report["step"].casefold(): report.get("status", "completed") for report in reports}
+    seen = {step for step, status in latest.items() if status == "completed"}
+    return [
+        step for step in unique_steps([plan_step(value) for value in steps])
+        if step["task"].casefold() not in seen
+    ][:slots]
 
 
 def clue_evidence(items, question: str, tools: RunTools) -> list[dict]:
@@ -513,7 +530,9 @@ async def execute_plan(request: AgentRequest, tools: RunTools, context: str) -> 
     # Preserve the supervisor's tool budgets and document reader across SDK sessions.
     focused = request.search_scope == "focused" and not request.read_full_documents
     tools.reader = DocumentReader(max_windows=6 if focused else None)
-    reports: list[dict] = []
+    task = request.task
+    reports: list[dict] = list(task.reports[-12:]) if task else []
+    executed = 0
     required_steps = len(prompts.CLUE_STEPS) if request.linked_clues else 0
     minimum_turns = max(4, required_steps * 2 + 1)
     remaining_turns = max(minimum_turns, request.settings.agent_max_turns) - 1
@@ -528,23 +547,43 @@ async def execute_plan(request: AgentRequest, tools: RunTools, context: str) -> 
         )
     if request.linked_clues:
         context += "\n" + prompts.CLUE_GUIDANCE
-        pending = list(prompts.CLUE_STEPS)
+    resuming_plan = request.task_relation == "continue" and task and (
+        request.resume_task or resume_requested(request.prompt)
+    )
+    if resuming_plan:
+        pending = task.remaining()
+    elif request.linked_clues and request.task_relation == "new":
+        pending = [plan_step(text) for text in prompts.CLUE_STEPS]
     else:
         pending = await revise_plan(
-            request, context, [], reports,
+            request, context, task.remaining() if task else [], reports,
             1 if request.recommendations else min(max_steps, remaining_turns // 2), tools,
         )
-    if not pending:
-        pending = ["核查用户的各项研究要求，收集并核对必要证据和产物。"]
-    while pending and remaining_turns >= 2 and not request.stop_research:
-        step, *pending = pending
+    if not pending and not reports:
+        pending = [plan_step("核查用户的各项研究要求，收集并核对必要证据和产物。")]
+    if not resuming_plan and not request.linked_clues and request.preferred_assignee != "supervisor":
+        first_evidence = next((step for step in pending if not step.get("requires_user_input")), None)
+        if first_evidence and first_evidence["assignee"] == "supervisor":
+            first_evidence["assignee"] = request.preferred_assignee
+    if task:
+        task.active_step, task.pending = None, pending
+        tools.save_task()
+    while pending and executed < max_steps and remaining_turns >= 2 and not request.stop_research:
+        planned, *pending = pending
+        step, assignee = planned["task"], planned["assignee"]
+        if task:
+            task.active_step, task.pending = planned, pending
+            tools.save_task()
         tools.search_finished = False
         tools.searches_without_progress = 0
-        await tools.queue.put({"type": "status", "stage": "executing", "message": step})
+        await tools.queue.put({
+            "type": "status", "stage": "executing", "message": step, "assignee": assignee,
+        })
         step_turns = min(8, max(2, remaining_turns // (1 + len(pending))))
         remaining_turns -= step_turns
-        slots = min(max_steps - len(reports) - 1, remaining_turns // 2)
-        independent = request.linked_clues and len(reports) < 2
+        executed += 1
+        slots = min(max_steps - executed, remaining_turns // 2)
+        independent = request.linked_clues and len(reports) < 2 and request.task_relation != "revise"
         previous = ""
         if not independent:
             previous = (
@@ -563,30 +602,61 @@ async def execute_plan(request: AgentRequest, tools: RunTools, context: str) -> 
                 # Keep the supervisor's run-wide cap and leave queries for the
                 # other clue route and the cross-check.
                 tools.search_ceiling = (base_search_limit * (len(reports) + 1) + 2) // 3
-            output = await call_role(
-                request, prompts.EXECUTOR, step_input, step_turns, tools, allow_artifacts=True,
-            )
-            report = {"step": step, "result": output[:4000]}
+            delegated = False
+            if assignee != "supervisor" and tools.delegations < request.settings.agent_delegation_limit:
+                arguments = {**planned, "task_type": assignee}
+                arguments.pop("assignee")
+                arguments.pop("requires_user_input", None)
+                result = await tools.invoke("delegate_task", arguments)
+                data = json.loads(result["content"][0]["text"])
+                delegated = not result["is_error"]
+                if delegated:
+                    output = data["output"]
+                else:
+                    step_input += "\n委派未完成，使用已保存的证据继续本步骤。\n" + step
+            if not delegated:
+                output = await call_role(
+                    request, prompts.EXECUTOR, step_input, step_turns, tools, allow_artifacts=True,
+                )
+            report = {
+                "step": step, "assignment": planned,
+                "assignee": assignee if delegated else "supervisor",
+                "result": output[:4000], "status": "completed" if delegated else "blocked",
+            }
             try:
                 handoff = json.loads(clean_json(output))
                 result = handoff["result"]
                 if not isinstance(result, str) or not result.strip():
                     raise ValueError("Empty step result")
-                report = {"step": step, "result": result[:4000]}
+                report["result"] = result[:4000]
+                report["status"] = "blocked" if handoff.get("step_status") == "blocked" else "completed"
+                if task:
+                    task.record_constraints(handoff.get("user_constraints"))
                 if request.linked_clues:
                     report["clue_evidence"] = clue_evidence(
-                        handoff.get("clue_evidence"), request.prompt, tools,
+                        handoff.get("clue_evidence"),
+                        "\n".join([task.goal, *task.requirements]) if task else request.prompt,
+                        tools,
                     )
-                if not independent:
-                    update = plan_steps(handoff["remaining_steps"], [*reports, report], slots)
+                if not independent and not delegated:
+                    history = task.reports if task else reports
+                    update = plan_steps(handoff["remaining_steps"], [*history, report], slots)
             except (KeyError, TypeError, ValueError):
                 pass
         except Exception as exc:
             logger.warning("Research step failed: %s", type(exc).__name__)
-            report = {"step": step, "result": "执行失败，检查来源账本中的部分证据。"}
+            report = {
+                "step": step, "assignment": planned, "assignee": assignee,
+                "result": "执行失败，检查来源账本中的部分证据。", "status": "failed",
+            }
         finally:
             tools.search_ceiling = None
         reports.append(report)
+        if task:
+            task.reports.append(report)
+            task.active_step = None
+            task.pending = unique_steps(pending + unresolved_steps(task.reports))
+            tools.save_task()
         if len(reports) < required_steps:
             continue
         if slots and not request.stop_research:
@@ -599,11 +669,18 @@ async def execute_plan(request: AgentRequest, tools: RunTools, context: str) -> 
                         "message": "已按步骤结果更新后续计划",
                     })
                 pending = update
+            if task:
+                task.pending = unique_steps(pending + unresolved_steps(task.reports))
+                tools.save_task()
         else:
             break
+    if task:
+        task.pending = unique_steps(pending + unresolved_steps(task.reports))
+        task.status = "finalizing"
+        tools.save_task()
     answer_data = {
-        "step_reports": reports,
-        "pending_steps": pending,
+        "step_reports": reports[-12:],
+        "pending_steps": task.pending if task else pending,
         "artifacts": [{"id": item["id"], "name": item["name"]} for item in tools.artifacts],
     }
     return await call_role(
@@ -616,6 +693,47 @@ async def execute_plan(request: AgentRequest, tools: RunTools, context: str) -> 
     )
 
 
+def unresolved_steps(reports: list[dict]) -> list[PlanStep]:
+    latest = {row["step"].casefold(): row for row in reports}
+    return [
+        plan_step(row.get("assignment", row["step"])) for row in latest.values()
+        if row.get("status") in {"failed", "blocked"}
+    ]
+
+
+def start_task(request: AgentRequest, tools: RunTools, needs_diagram: bool, needs_word: bool):
+    task = request.previous_task if request.task_relation in {"continue", "revise"} else None
+    owned_documents = None
+    if task:
+        if request.restore_resources:
+            owned_documents = request.restore_resources(task)
+        if request.task_relation == "revise":
+            task.reports = [{**report, "status": "needs_review"} for report in task.reports]
+        if request.task_relation == "continue":
+            for key in ("search_scope", "recommendations", "linked_clues"):
+                if key in task.profile:
+                    setattr(request, key, task.profile[key])
+            request.read_full_documents |= task.profile.get("read_full_documents", False)
+            needs_diagram = needs_diagram or task.profile.get("diagram", False)
+            needs_word = needs_word or task.profile.get("word", False)
+        task.add_requirement(request.prompt)
+        tools.restore_task(task, owned_documents)
+    else:
+        task = TaskState(goal=request.prompt)
+    task.status = "running"
+    task.document_ids = [doc["id"] for doc in request.documents]
+    task.skill_ids = request.skill_ids
+    task.disabled_builtin_skill_ids = request.disabled_builtin_skill_ids
+    task.profile = {
+        "search_scope": request.search_scope, "recommendations": request.recommendations,
+        "linked_clues": request.linked_clues, "read_full_documents": request.read_full_documents,
+        "diagram": needs_diagram, "word": needs_word,
+    }
+    request.task = task
+    tools.save_task()
+    return needs_diagram, needs_word
+
+
 # 日常问答使用短流程，研究任务依计划逐步执行。
 async def _workflow(request: AgentRequest, queue: asyncio.Queue):
     if not request.settings.deepseek_api_key:
@@ -625,6 +743,16 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
     context = await context_for(request, queue)
     context, needs_diagram = await prepare_skills(request, tools, context, call_role)
     needs_word = word_requested(request.prompt)
+    if not request.general_task:
+        needs_diagram, needs_word = start_task(request, tools, needs_diagram, needs_word)
+        if request.task_relation != "new":
+            context += "\n已保存的研究任务及用户更新（本轮原话优先）：\n" + json.dumps(
+                request.task.context(), ensure_ascii=False,
+            )
+            context += "\n可用附件：\n" + json.dumps(
+                [{"id": doc["id"], "name": doc["name"]} for doc in request.documents],
+                ensure_ascii=False,
+            )
     if needs_word:
         context += "\n本轮需要交付 Word。请直接写出完整正文，系统会在成稿后导出附件。"
     if request.general_task:
@@ -660,7 +788,21 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
         except AgentFailure:
             warning = "本轮 SVG 生成未通过校验；文字研究继续完成，不能声称图已生成。"
             await queue.put({"type": "status", "stage": "artifact", "message": warning})
-    await deliver_answer(tools, answer, needs_word)
+            if not any(step["task"] == "补齐请求的 SVG 附件" for step in request.task.pending):
+                request.task.pending.append(plan_step("补齐请求的 SVG 附件"))
+                tools.save_task()
+    await deliver_answer(
+        tools, answer,
+        needs_word and not any(item["media_type"] == DOCX_MEDIA_TYPE for item in tools.artifacts),
+    )
+    if needs_word:
+        pending_word = "补齐请求的 Word 附件"
+        if any(item["media_type"] == DOCX_MEDIA_TYPE for item in tools.artifacts):
+            request.task.pending = [step for step in request.task.pending if step["task"] != pending_word]
+        elif not any(step["task"] == pending_word for step in request.task.pending):
+            request.task.pending.append(plan_step(pending_word))
+        tools.save_task()
+    request.task_finished = True
 
 
 async def deliver_answer(tools: RunTools, answer: str, needs_word: bool):

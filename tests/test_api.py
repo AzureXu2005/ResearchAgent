@@ -14,7 +14,7 @@ from research_agent.agent.tools import RunTools
 from research_agent.api_usage import record_attempt
 from research_agent.config import Settings
 from research_agent.main import create_app
-from research_agent.models import Document, Run
+from research_agent.models import Conversation, ConversationTask, Document, Message, Run
 from research_agent.scratch import ScratchSpace
 from research_agent.word import DOCX_MEDIA_TYPE
 
@@ -390,6 +390,140 @@ def test_restart_marks_stale_jobs_interrupted(client, app):
     app.state.jobs.recover()
     assert client.get(f"/api/runs/{run_id}").json()["status"] == "interrupted"
     assert wait_document(client, doc_id)["status"] == "failed"
+
+
+def test_research_task_resumes_after_restart_and_long_history_compaction(tmp_path, monkeypatch):
+    from research_agent.agent import prompts, runtime
+
+    settings = Settings(
+        _env_file=None, data_dir=tmp_path, database_url=f"sqlite:///{tmp_path / 'resume.db'}",
+        deepseek_api_key="test", context_budget_chars=12000,
+    )
+    actions = []
+    opening_goal = "调研公开算法，硬约束是不使用私有数据"
+    revision = "修正口径，只比较公开样本，并导出证据矩阵 CSV"
+    first_step, second_step = "核对公开数据", "比较算法表现"
+
+    async def role(request, prompt, content, max_turns, tools=None, **kwargs):
+        if prompt == prompts.COMPACTOR:
+            actions.append("compact")
+            return "通用讨论摘要"
+        if prompt == prompts.SKILL_ROUTER:
+            if request.prompt == "检查一件无关的事":
+                return '{"mode":"general","search_scope":"focused","task_relation":"new"}'
+            if request.prompt == revision:
+                return '{"mode":"research","task_relation":"revise"}'
+            return '{"mode":"research","task_relation":"new"}'
+        if prompt == prompts.PLANNER:
+            if request.prompt == revision:
+                assert '"status": "needs_review"' in content
+                return '{"steps":["比较算法表现"]}'
+            assert request.prompt == opening_goal
+            return json.dumps({"steps": [first_step, second_step]}, ensure_ascii=False)
+        if prompt == prompts.EXECUTOR:
+            async def search(query, count):
+                return [{"url": f"https://example.org/{query}", "text": f"evidence for {query}"}]
+
+            monkeypatch.setattr(tools.provider, "search", search)
+            if content.endswith(first_step):
+                actions.append("first")
+                await tools.invoke("search_web", {"query": "datasets"})
+                return json.dumps({
+                    "result": "确认公开数据来源 S1", "user_constraints": ["不使用私有数据"],
+                    "remaining_steps": [second_step],
+                }, ensure_ascii=False)
+            assert content.endswith(second_step)
+            if request.prompt == opening_goal:
+                await tools.invoke("search_web", {"query": "partial"})
+                await asyncio.Event().wait()
+            assert "不使用私有数据" in content and "确认公开数据来源 S1" in content
+            assert request.documents[0]["name"] == "数据约束.txt"
+            assert tools.sources["https://example.org/partial"]["source_id"] == "S2"
+            if request.prompt == "继续":
+                actions.append("resumed")
+                await tools.invoke("search_web", {"query": "comparison"})
+                assert tools.sources["https://example.org/comparison"]["source_id"] == "S3"
+            if request.prompt == revision:
+                artifact = await tools.invoke("delegate_task", {
+                    "task_type": "synthesize", "task": "将已核对的证据整理为 CSV",
+                    "deliverable": {"name": "证据矩阵.csv", "purpose": "供后续比较使用"},
+                })
+                assert not artifact["is_error"]
+            return '{"result":"已比较公开样本","remaining_steps":[]}'
+        if prompt == prompts.SYNTHESIZER:
+            await tools.invoke("create_file", {"name": "证据矩阵.csv", "content": "source,result"})
+            return "证据矩阵已创建。"
+        if prompt in (prompts.CONTEXT_NOTE, prompts.MEMORY):
+            return '{"items":[]}'
+        return "已完成。"
+
+    monkeypatch.setattr(runtime, "call_role", role)
+    initial = create_app(settings)
+    with TestClient(initial) as client:
+        user = register(client)
+        conversation = create_conversation(client)
+        endpoint = f"/api/conversations/{conversation}"
+        with initial.state.session_factory() as db:
+            doc = Document(
+                user_id=user["id"], name="数据约束.txt", scope="attachment",
+                status="ready", path="data-constraints.txt",
+                pages=[{"number": 1, "text": "使用公开样本。"}],
+            )
+            db.add(doc)
+            db.commit()
+            document_id = doc.id
+        first_id = client.post(f"{endpoint}/runs", json={
+            "message": opening_goal, "document_ids": [document_id],
+        }).json()["id"]
+        for _ in range(250):
+            state = client.get(f"{endpoint}/task").json()
+            if (
+                state and state["active_step"] == {"task": second_step, "assignee": "supervisor"}
+                and len(state["sources"]) == 2
+            ):
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("The active step and its evidence were not checkpointed")
+        assert state["reports"][0]["step"] == first_step
+        cookies = dict(client.cookies)
+
+    # Recreate the state seen after abrupt process exit, before the new worker recovers.
+    with initial.state.session_factory() as db:
+        db.get(Run, first_id).status = "running"
+        row = db.get(ConversationTask, conversation)
+        row.state = {**row.state, "status": "running", "active_step": second_step}
+        db.add_all([
+            Message(conversation_id=conversation, role=role_name, content=f"第{index}轮 " + "材料" * 700)
+            for index in range(25) for role_name in ("user", "assistant")
+        ])
+        db.commit()
+
+    restarted = create_app(settings)
+    with TestClient(restarted, cookies=cookies) as client:
+        assert client.get(f"/api/runs/{first_id}").json()["status"] == "interrupted"
+        assert client.get(f"{endpoint}/task").json()["status"] == "interrupted"
+        for message in ("继续", revision, "检查一件无关的事"):
+            run = client.post(f"{endpoint}/runs", json={"message": message}).json()
+            assert '"status": "completed"' in client.get(f"/api/runs/{run['id']}/events").text
+        state = client.get(f"{endpoint}/task").json()
+        assert state["id"] == row.state["id"]
+        assert state["status"] == "completed" and not state["pending"] and not state["active_step"]
+        assert revision in state["requirements"]
+        assert state["constraints"] == ["不使用私有数据"]
+        assert actions.count("first") == actions.count("resumed") == 1
+        assert actions.count("compact") > 1
+        assert state["artifacts"][0]["name"] == "证据矩阵.csv"
+        assert client.get(state["artifacts"][0]["url"]).text == "source,result"
+        with restarted.state.session_factory() as db:
+            assert db.get(Conversation, conversation).summarized_messages > 0
+        client.cookies.clear()
+        register(client, email="other@example.com")
+        assert client.get(f"{endpoint}/task").status_code == 404
+        client.cookies.clear()
+        client.cookies.update(cookies)
+        assert client.delete(endpoint).status_code == 200
+        assert client.get(f"{endpoint}/task").status_code == 404
 
 
 def test_model_failure_is_not_success_and_does_not_expose_secrets(client, app):

@@ -5,6 +5,7 @@ import json
 from jsonschema import ValidationError, validate
 
 from research_agent.agent import prompts
+from research_agent.agent.task_state import resume_requested
 from research_agent.diagrams import DIAGRAM_SCHEMA
 
 
@@ -34,10 +35,15 @@ async def prepare_skills(request, tools, context, call_role):
         }
         for s in request.skills
     ]
+    prior = request.previous_task
+    saved_context = (
+        "\n最近的研究任务供判断是否接续：\n" + json.dumps(prior.context(), ensure_ascii=False)
+        if prior else ""
+    )
     raw = await call_role(
         request,
         prompts.SKILL_ROUTER,
-        context + "\n可用技能目录：\n" + json.dumps(catalog, ensure_ascii=False),
+        context + saved_context + "\n可用技能目录：\n" + json.dumps(catalog, ensure_ascii=False),
         2,
     )
     try:
@@ -45,6 +51,12 @@ async def prepare_skills(request, tools, context, call_role):
         request.general_task = routing.get("mode") == "general" and not request.documents
         request.linked_clues = routing.get("linked_clues") is True
         request.recommendations = routing.get("recommendations") is True
+        assignee = routing.get("preferred_assignee")
+        if assignee in ("supervisor", "investigate", "deep_analysis"):
+            request.preferred_assignee = assignee
+        relation = routing.get("task_relation")
+        if prior and relation in ("continue", "revise"):
+            request.task_relation = relation
         scope = routing.get("search_scope")
         if scope in ("focused", "standard", "broad"):
             request.search_scope = scope
@@ -55,6 +67,12 @@ async def prepare_skills(request, tools, context, call_role):
             selections = []
     except (ValueError, AttributeError):
         selections, needs_diagram = [], False
+    if prior and request.task_relation != "revise" and (
+        request.resume_task or resume_requested(request.prompt)
+    ):
+        request.task_relation = "continue"
+    if request.task_relation != "new":
+        request.general_task = False
     if needs_diagram:
         request.general_task = False
     if request.linked_clues:

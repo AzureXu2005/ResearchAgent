@@ -43,7 +43,10 @@ class RunTools:
         if self._run is self:
             self.provider = SearchProvider(request.settings)
             self.sources: dict[str, dict] = {}
+            self.source_number = 0
+            self.added_sources = 0
             self.artifacts: list[dict] = []
+            self.prior_artifacts = 0
             self._pages: dict[str, dict] = {}
             self.scratch = ScratchSpace(request.workspace)
             self.scratch_calls = 0
@@ -77,13 +80,43 @@ class RunTools:
         result = []
         for value in values:
             identity = value.get("url") or f"{value.get('document_id')}:{value.get('page')}"
-            if identity not in self.sources and len(self.sources) < 160:
-                self.sources[identity] = {**value, "source_id": f"S{len(self.sources) + 1}"}
+            if identity not in self.sources and self._run.added_sources < 160:
+                self._run.source_number += 1
+                self._run.added_sources += 1
+                self.sources[identity] = {**value, "source_id": f"S{self._run.source_number}"}
             elif identity in self.sources:
                 self.sources[identity] = {**self.sources[identity], **value}
             saved = self.sources.get(identity, value)
             result.append({**saved, "text": str(value.get("text", ""))[:16000]})
         return result
+
+    def restore_task(self, task, owned_documents: set[str] | None) -> None:
+        self.sources.update({
+            key: dict(value) for key, value in task.sources.items()
+            if owned_documents is None or not value.get("document_id")
+            or value["document_id"] in owned_documents
+        })
+        self.source_number = task.source_number
+        for source in self.sources.values():
+            self._seen_works.update(source_keys(source))
+        self.artifacts.extend(task.artifacts)
+        self.prior_artifacts = len(self.artifacts)
+
+    def save_task(self) -> None:
+        task = self.request.task
+        if task and self.request.persist_task:
+            task.source_number = self._run.source_number
+            task.sources = {
+                key: {
+                    **value,
+                    "text": str(value.get("text", ""))[:4000],
+                    "checkpoint_excerpt": (
+                        bool(value.get("checkpoint_excerpt")) or len(str(value.get("text", ""))) > 4000
+                    ),
+                }
+                for key, value in self.sources.items()
+            }
+            self.request.persist_task(task)
 
     # 将账本压缩成带短摘录的 JSON，供主管或子 Agent 使用，避免反复携带全文。
     def ledger(self, excerpt_chars: int = 600, *, max_chars: int = 12000, query: str = "") -> str:
@@ -315,6 +348,7 @@ class RunTools:
                 from research_agent.agent.runtime import evidence_fallback
 
                 self.request.checkpoint = evidence_fallback(self.request, self)
+                self.save_task()
         # 用户取消需向上传播，不能作为普通工具错误吞掉，否则后台任务会继续运行。
         except asyncio.CancelledError:
             await self.queue.put(
@@ -373,7 +407,11 @@ class RunTools:
         if name == "ask_user":
             if not self.request.ask_user:
                 raise ValueError("本轮不支持交互，请在最终回复中说明缺失信息。")
-            return {"answer": await self.request.ask_user(args)}
+            answer = await self.request.ask_user(args)
+            if self.request.task:
+                self.request.task.add_requirement(f"补充信息（{args['question'].strip()}）：{answer}")
+                self.save_task()
+            return {"answer": answer}
         # 相关性判断必须关联本轮真实来源；direct 不能同时存在未满足的硬条件。
         if name == "assess_source":
             source = next(
@@ -474,17 +512,31 @@ class RunTools:
             if document is None:
                 raise ValueError("文档不在本轮授权附件中。")
             reader = reader or self.reader
-            if reader.closed(self.request.documents):
-                raise ValueError("附件阅读已结束，请根据已有正文回答本轮问题。")
-            result = reader.read(document, args, self.request.settings.read_window_chars)
+            documents = self.request.documents
+            result = (
+                {"document_id": document["id"], "name": document["name"]}
+                if reader.closed(documents)
+                else reader.read(document, args, self.request.settings.read_window_chars)
+            )
             if "text" in result:
                 self.document_reads += 1
-                self.remember([{
+                source, = self.remember([{
                     "document_id": document["id"],
                     "title": document["name"],
                     "text": result["text"],
                     "page": f"offset:{result['offset']}",
                 }])
+                if "source_id" in source:
+                    result["source_id"] = source["source_id"]
+            if reason := reader.closure_reason(documents):
+                result.update({
+                    "reading_closed": True,
+                    "reason": reason,
+                    "unread_content": reason != "all_read",
+                    "next_offset": None,
+                    "has_more": False,
+                    "notice": "附件读取已结束，请根据已读证据完成分析，并说明仍未核实的内容。",
+                })
             return result
         # 只读取本轮允许的技能及其资源；读取脚本文本不等于执行脚本。
         if name == "read_skill":
@@ -541,7 +593,10 @@ class RunTools:
                 raise ValueError(f"文本附件内容最多 {MAX_TEXT_ATTACHMENT_CHARS} 字符。")
             if extension == ".py" and (
                 len(content.encode("utf-8")) > 16 * 1024
-                or sum(a["name"].lower().endswith(".py") for a in self.artifacts) >= 2
+                or sum(
+                    a["name"].lower().endswith(".py")
+                    for a in self.artifacts[self._run.prior_artifacts:]
+                ) >= 2
             ):
                 raise ValueError("每轮最多交付两个 16 KiB 内的 Python 示例。")
             media_type = "text/html" if extension == ".html" else "text/plain"
@@ -614,6 +669,30 @@ class RunTools:
             raise ValueError("task_type 必须是 investigate、review、deep_analysis 或 synthesize。")
         if not 1 <= len(task) <= 4000:
             raise ValueError("委派任务描述需为 1–4000 字符，请写明目标、范围与要求。")
+        scope = ""
+        if task_type == "review":
+            claims = args.get("review_claims")
+            if not isinstance(claims, list) or not 1 <= len(claims) <= 3 or any(
+                not isinstance(row, dict) or any(
+                    not isinstance(row.get(key), str) or not 1 <= len(row[key].strip()) <= 600
+                    for key in ("claim", "impact")
+                )
+                for row in claims
+            ):
+                raise ValueError("复核需要 1–3 条具体断言，并逐条说明复核结果会改变什么结论。")
+            scope = "\n仅复核以下影响结论的疑点：" + json.dumps(claims, ensure_ascii=False)
+        if task_type == "synthesize":
+            deliverable = args.get("deliverable")
+            if (
+                not isinstance(deliverable, dict)
+                or any(not isinstance(deliverable.get(key), str) or not deliverable[key].strip()
+                       for key in ("name", "purpose"))
+                or len(deliverable["name"]) > 100 or len(deliverable["purpose"]) > 600
+                or PurePath(deliverable["name"]).suffix.lower()
+                not in TEXT_ATTACHMENT_SUFFIXES + (".svg", ".drawio")
+            ):
+                raise ValueError("整理需要明确独立产物的文件名和用途。")
+            scope = "\n单独交付以下产物：" + json.dumps(deliverable, ensure_ascii=False)
         if self.request.stop_research:
             raise ValueError("已到任务时间边界，请根据已有证据收尾。")
         if self._run.delegations >= self.request.settings.agent_delegation_limit:
@@ -624,10 +703,16 @@ class RunTools:
         content = (
             "被委派的子任务：\n"
             + task
+            + scope
             + "\n\n当前已取得的证据（来源账本节选，供参考；可在需要时重新调用工具核实）：\n"
             + self.ledger(450, max_chars=8000, query=task)
         )
+        if self.request.task:
+            content += "\n当前研究目标及用户要求：\n" + json.dumps(
+                self.request.task.context(), ensure_ascii=False,
+            )
         tools = RunTools(self.request, self.queue, parent=self)
+        artifact_count = len(self.artifacts)
         try:
             output = await call_role(
                 self.request,
@@ -653,11 +738,15 @@ class RunTools:
                 f"{role_name(role_prompt)}子智能体没有返回有效内容，"
                 "请在任务描述中补充具体要求后重试。"
             )
+        if task_type == "synthesize" and not any(
+            item["name"] == deliverable["name"] for item in self.artifacts[artifact_count:]
+        ):
+            raise ValueError("整理子智能体尚未生成指定产物。请调整委派或继续已有工作。")
         return {"task_type": task_type, "output": output[:16000]}
 
     # 发出产物事件并返回引用信息；实际持久化由消费队列事件的外层任务管理器负责。
     async def artifact(self, name: str, media_type: str, content: str) -> dict:
-        if len(self.artifacts) >= 12:
+        if len(self.artifacts) - self._run.prior_artifacts >= 12:
             raise ValueError("本轮附件数量已达上限。")
         artifact = {
             "type": "artifact",
@@ -791,6 +880,19 @@ class RunTools:
                             "enum": ["investigate", "review", "deep_analysis", "synthesize"],
                         },
                         "task": {"type": "string"},
+                        "review_claims": {
+                            "type": "array", "minItems": 1, "maxItems": 3,
+                            "description": "仅 review 使用。列出会影响结论的具体断言和判断影响。",
+                            "items": {
+                                "type": "object", "required": ["claim", "impact"],
+                                "properties": {"claim": {"type": "string"}, "impact": {"type": "string"}},
+                            },
+                        },
+                        "deliverable": {
+                            "type": "object", "required": ["name", "purpose"],
+                            "description": "仅 synthesize 使用。指定独立产物的文件名和用途。",
+                            "properties": {"name": {"type": "string"}, "purpose": {"type": "string"}},
+                        },
                     },
                     "required": ["task_type", "task"],
                 },
@@ -1015,11 +1117,7 @@ class RunTools:
             )
 
         def read_enabled(context, agent):
-            if max_turns is not None and max_turns > 1:
-                # Keep the last model turn for answering, even if more text is available.
-                if context.usage.requests >= max_turns - 1:
-                    return False
-            return bool(self.request.documents) and not reader.closed(self.request.documents)
+            return bool(self.request.documents)
 
         for name, description, schema in self.definitions(allow_artifacts):
             # 参数解析与校验统一进入工具轨迹，失败结果可由模型在下一轮修正。

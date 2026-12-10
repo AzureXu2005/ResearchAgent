@@ -272,7 +272,12 @@ async def test_single_oversized_history_is_compressed_instead_of_silently_trunca
 
 
 async def test_role_handoff_is_budgeted_with_original_question_preserved(request_data, monkeypatch):
+    from research_agent.agent.task_state import TaskState
+
     request_data.settings.context_budget_chars = 12000
+    request_data.task = TaskState(
+        goal="旧任务需要引用公开数据", constraints=["仅使用公开数据"],
+    )
     seen = []
 
     async def fake_query(request, role_prompt, content, *args, **kwargs):
@@ -285,6 +290,7 @@ async def test_role_handoff_is_budgeted_with_original_question_preserved(request
     assert all(len(content) <= 12000 for content in seen)
     assert request_data.prompt in seen[-1]
     assert "https://arxiv.org/abs/123" in seen[-1]
+    assert "仅使用公开数据" in seen[-1]
 
 
 @pytest.mark.parametrize("max_turns", [1, 3])
@@ -428,6 +434,140 @@ async def test_recommendations_begin_with_one_focused_step(request_data, monkeyp
     events = [event async for event in run_agent(request_data)]
     assert events[-1]["type"] == "done"
     assert len(steps) == 1 and steps[0].endswith("验证三个单卡可行方向")
+
+
+@pytest.mark.parametrize("exhaust_model_turns", [False, True])
+async def test_pdf_comparison_delegates_first_and_keeps_read_evidence_at_limits(
+    request_data, monkeypatch, exhaust_model_turns,
+):
+    import fitz
+    import httpx
+    from openai import AsyncOpenAI
+
+    from research_agent.agent import prompts, runtime
+    from research_agent.documents import extract_document
+
+    request_data.prompt = "对比附件两篇论文的方法、实验设置和局限。"
+    request_data.settings.read_window_chars = 1000
+    for name in ("Alpha", "Beta"):
+        with fitz.open() as pdf:
+            for _ in range(5):
+                page = pdf.new_page()
+                for row in range(25):
+                    page.insert_text((48, 36 + row * 20), f"{name} method and public experiment " * 2)
+            pages = extract_document(pdf.tobytes(), f"{name}.pdf")
+        request_data.documents.append({
+            "id": name, "name": f"{name}.pdf",
+            "text": "\n".join(f"[第 {page.number} 页]\n{page.text}" for page in pages),
+        })
+
+    roles = []
+    child_calls = 0
+    closure_responses = []
+
+    def model(http_request):
+        nonlocal child_calls
+        request = json.loads(http_request.content)
+        system = request["messages"][0]["content"]
+        messages = json.dumps(request["messages"], ensure_ascii=False)
+        message = {"role": "assistant", "content": None}
+        finish = "stop"
+        if prompts.SKILL_ROUTER in system:
+            roles.append("router")
+            message["content"] = (
+                '{"mode":"research","search_scope":"focused","preferred_assignee":"deep_analysis"}'
+            )
+        elif prompts.PLANNER in system:
+            roles.append("planner")
+            message["content"] = (
+                '{"steps":[{"task":"比较两篇论文的原文证据","assignee":"supervisor"}]}'
+                if child_calls == 0 else '{"steps":[]}'
+            )
+        elif prompts.DEEP_ANALYSIS in system:
+            roles.append("specialist")
+            names = {tool["function"]["name"] for tool in request.get("tools", [])}
+            if names:
+                child_calls += 1
+                assert "read_document" in names
+                if child_calls > 1:
+                    tool_message = request["messages"][-1]
+                    assert tool_message["role"] == "tool"
+                    result = json.loads(tool_message["content"])
+                    assert not result["is_error"]
+                    result = json.loads(result["content"][0]["text"])
+                    if result.get("reading_closed"):
+                        closure_responses.append(result)
+                if child_calls <= (12 if exhaust_model_turns else 7):
+                    index = child_calls - 1
+                    message["tool_calls"] = [{
+                        "id": f"read_{child_calls}", "type": "function",
+                        "function": {"name": "read_document", "arguments": json.dumps({
+                            "document_id": ("Alpha", "Beta")[index % 2], "offset": index // 2 * 1000,
+                        })},
+                    }]
+                    finish = "tool_calls"
+            if finish == "stop":
+                assert "Alpha method" in messages and "Beta method" in messages
+                message["content"] = "Alpha 和 Beta 都用公开数据，S1 与 S2 支持方法对比。未读段落不作判断。"
+        else:
+            assert prompts.SUPERVISOR in system and prompts.EXECUTOR not in system
+            roles.append("supervisor")
+            assert "S1 与 S2 支持方法对比" in messages
+            message["content"] = "两篇论文的对比结论，依据 S1 与 S2。"
+        return httpx.Response(200, json={
+            "id": "chat-test", "object": "chat.completion", "created": 1,
+            "model": "deepseek-flash",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        })
+
+    def client_factory(**kwargs):
+        kwargs["http_client"] = httpx.AsyncClient(transport=httpx.MockTransport(model))
+        return AsyncOpenAI(**kwargs)
+
+    monkeypatch.setattr(runtime, "AsyncOpenAI", client_factory)
+    events = [event async for event in run_agent(request_data)]
+    assert roles[:3] == ["router", "planner", "specialist"]
+    assert roles[-2:] == ["planner", "supervisor"]
+    assert child_calls == (12 if exhaust_model_turns else 8)
+    assert closure_responses[0]["text"]
+    assert closure_responses[1]["reading_closed"] and "text" not in closure_responses[1]
+    assert not any(event["type"] == "error" for event in events)
+    assert [event["text"] for event in events if event["type"] == "delta"] == [
+        "两篇论文的对比结论，依据 S1 与 S2。",
+    ]
+    assert request_data.task.reports[0]["assignee"] == "deep_analysis"
+    assert request_data.task.reports[0]["status"] == "completed"
+
+
+@pytest.mark.parametrize("assignee", ["supervisor", "investigate"])
+async def test_plan_dispatches_simple_and_complex_search_to_their_assignees(
+    request_data, monkeypatch, assignee,
+):
+    from research_agent.agent import prompts, runtime
+
+    executed = []
+
+    async def role(request, prompt, content, max_turns, tools=None, **kwargs):
+        if prompt == prompts.SKILL_ROUTER:
+            return json.dumps({"mode": "research", "preferred_assignee": assignee})
+        if prompt == prompts.PLANNER:
+            return '{"steps":[]}' if executed else (
+                '{"steps":[{"task":"查询并核实论文来源","assignee":"supervisor"}]}'
+            )
+        if prompt == prompts.INVESTIGATOR:
+            executed.append("investigate")
+            return "已核实各来源"
+        if prompt == prompts.EXECUTOR:
+            executed.append("supervisor")
+            return '{"result":"已核实单一入口","remaining_steps":[]}'
+        return "交付来源"
+
+    monkeypatch.setattr(runtime, "call_role", role)
+    events = [event async for event in run_agent(request_data)]
+    assert executed == [assignee]
+    assert sum(event.get("name") == "delegate_task" for event in events) == (assignee == "investigate")
+    assert events[-1]["type"] == "done"
 
 
 async def test_linked_clues_cross_check_before_finalizing_or_replanning(request_data, monkeypatch):
@@ -713,14 +853,17 @@ async def test_unproductive_document_reads_close_only_the_current_role(request_d
     for query in ("missing", "not here", "no match"):
         result = await read.on_invoke_tool(None, json.dumps({"document_id": "mine", "find": query}))
         assert '"found": false' in json.loads(result)["content"][0]["text"]
-    assert not read.is_enabled(None, None)
+    assert read.is_enabled(None, None)
     retry = await read.on_invoke_tool(None, '{"document_id":"mine"}')
-    assert json.loads(retry)["is_error"]
+    stopped = json.loads(retry)
+    assert not stopped["is_error"]
+    assert json.loads(stopped["content"][0]["text"])["reason"] == "no_progress"
     reviewer_read = next(tool for tool in tools.functions() if tool.name == "read_document")
     assert reviewer_read.is_enabled(None, None)
     result = await reviewer_read.on_invoke_tool(None, '{"document_id":"mine"}')
     assert "Results and discussion" in result
-    assert not reviewer_read.is_enabled(None, None)
+    assert reviewer_read.is_enabled(None, None)
+    assert json.loads(json.loads(result)["content"][0]["text"])["reason"] == "all_read"
 
 
 @pytest.mark.parametrize("read_full_documents", [False, True])
@@ -738,7 +881,17 @@ async def test_focused_reads_stop_after_six_new_windows_unless_full_read_request
             None, json.dumps({"document_id": "mine", "offset": offset})
         )
         assert not json.loads(result)["is_error"]
-    assert read.is_enabled(None, None) == read_full_documents
+    assert read.is_enabled(None, None)
+    final_window = json.loads(json.loads(result)["content"][0]["text"])
+    retry = json.loads(await read.on_invoke_tool(None, '{"document_id":"mine","offset":6000}'))
+    payload = json.loads(retry["content"][0]["text"])
+    assert not retry["is_error"]
+    if read_full_documents:
+        assert payload["text"] == "a" * 1000
+    else:
+        assert final_window["reading_closed"] and final_window["next_offset"] is None
+        assert payload["reason"] == "window_limit" and payload["unread_content"]
+        assert "text" not in payload
 
 
 @pytest.mark.parametrize("finalizer_echoes_trace", [False, True])
@@ -993,10 +1146,38 @@ async def test_review_delegation_may_read_documents_but_not_search(request_data,
 
     monkeypatch.setattr(runtime, "call_role", fake_call)
     tools = RunTools(request_data, asyncio.Queue())
-    await tools.dispatch("delegate_task", {"task_type": "review", "task": "核对草稿数字"})
+    blocked = await tools.invoke("delegate_task", {"task_type": "review", "task": "全篇检查"})
+    assert blocked["is_error"] and not calls
+    await tools.dispatch("delegate_task", {
+        "task_type": "review", "task": "核对草稿数字",
+        "review_claims": [{"claim": "AUROC 为 0.85", "impact": "会改变模型排名"}],
+    })
     _, passed_tools, deny = calls[0]
     assert passed_tools is not tools and passed_tools.sources is tools.sources
     assert "search_web" in deny and "read_document" not in deny and "delegate_task" in deny
+
+
+async def test_synthesis_runs_only_for_named_independent_artifact(request_data, monkeypatch):
+    from research_agent.agent import prompts, runtime
+
+    calls = []
+
+    async def role(request, prompt, content, max_turns, tools=None, **kwargs):
+        assert prompt == prompts.SYNTHESIZER and "证据矩阵.csv" in content
+        calls.append(content)
+        if len(calls) > 1:
+            await tools.dispatch("create_file", {"name": "证据矩阵.csv", "content": "source,finding"})
+        return "已整理证据"
+
+    monkeypatch.setattr(runtime, "call_role", role)
+    tools = RunTools(request_data, asyncio.Queue())
+    common = {"task_type": "synthesize", "task": "整理证据"}
+    assert (await tools.invoke("delegate_task", common))["is_error"]
+    assert calls == []
+    args = {**common, "deliverable": {"name": "证据矩阵.csv", "purpose": "后续研究引用"}}
+    assert (await tools.invoke("delegate_task", args))["is_error"]
+    assert not (await tools.invoke("delegate_task", args))["is_error"]
+    assert tools.artifacts[0]["name"] == "证据矩阵.csv"
 
 
 async def test_search_quota_is_fresh_per_delegation_even_for_the_same_specialist(

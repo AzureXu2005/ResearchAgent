@@ -19,6 +19,7 @@ from research_agent.models import (
     Artifact,
     Clarification,
     Conversation,
+    ConversationTask,
     Document,
     Memory,
     MemoryProvenance,
@@ -70,6 +71,7 @@ class ConversationInput(BaseModel):
 
 class RunInput(BaseModel):
     message: str = Field(min_length=1, max_length=16000)
+    resume_task: bool = False
     document_ids: list[str] = Field(default_factory=list, max_length=10)
     skill_ids: list[str] = Field(default_factory=list, max_length=5)
     disabled_builtin_skill_ids: list[str] = Field(default_factory=list, max_length=10)
@@ -147,6 +149,7 @@ def delete_conversation(
     if any(run.status not in TERMINAL for run in runs):
         raise HTTPException(409, "请先停止正在运行的任务")
     run_ids = [run.id for run in runs]
+    db.execute(delete(ConversationTask).where(ConversationTask.conversation_id == conversation_id))
     db.execute(delete(Clarification).where(Clarification.run_id.in_(run_ids)))
     db.execute(delete(RunEvent).where(RunEvent.run_id.in_(run_ids)))
     db.execute(delete(Run).where(Run.conversation_id == conversation_id))
@@ -155,6 +158,35 @@ def delete_conversation(
     db.delete(conversation)
     db.commit()
     return {"ok": True}
+
+
+@router.get("/conversations/{conversation_id}/task")
+def get_conversation_task(
+    conversation_id: str, user: User = Depends(current_user), db: Session = Depends(database),
+):
+    owned(db, Conversation, conversation_id, user.id)
+    row = db.get(ConversationTask, conversation_id)
+    return row.state if row else None
+
+
+def task_document(doc: Document) -> dict:
+    return {
+        "id": doc.id, "name": doc.name,
+        "text": "\n\n".join(
+            f"[第 {page['number']} 页]\n{page['text']}\n{page.get('warning', '')}"
+            for page in doc.pages
+        ),
+    }
+
+
+def task_skill(db: Session, skill: Skill) -> dict:
+    return {
+        **public(skill, "id name description content"),
+        "files": {
+            row.path: {"content": row.content, "size": row.size}
+            for row in db.scalars(select(SkillResource).where(SkillResource.skill_id == skill.id))
+        },
+    }
 
 
 @router.post("/conversations/{conversation_id}/runs", status_code=202)
@@ -186,16 +218,15 @@ async def create_run(
     )
     if active_count >= 3:
         raise HTTPException(429, "最多同时提交三个任务，请等待已有任务完成")
+    saved = db.get(ConversationTask, conversation_id)
+    if body.resume_task and not saved:
+        raise HTTPException(409, "本对话暂无可接续的研究任务")
     documents = []
     for document_id in dict.fromkeys(body.document_ids):
         doc = owned(db, Document, document_id, user.id)
         if doc.status != "ready":
             raise HTTPException(409, f"文档 {doc.name} 尚未处理完成")
-        text = "\n\n".join(
-            f"[第 {page['number']} 页]\n{page['text']}\n{page.get('warning', '')}"
-            for page in doc.pages
-        )
-        documents.append({"id": doc.id, "name": doc.name, "text": text})
+        documents.append(task_document(doc))
     skills = [dict(skill) for skill in builtin_skills()]
     for sid in dict.fromkeys(body.skill_ids):
         if sid.startswith("builtin:"):
@@ -203,13 +234,7 @@ async def create_run(
                 raise HTTPException(404, "技能不存在")
             continue
         row = owned(db, Skill, sid, user.id)
-        resources = db.scalars(select(SkillResource).where(SkillResource.skill_id == row.id)).all()
-        skills.append(
-            {
-                **public(row, "name description content"),
-                "files": {r.path: {"content": r.content, "size": r.size} for r in resources},
-            }
-        )
+        skills.append(task_skill(db, row))
     skills = [s for s in skills if s.get("id") not in body.disabled_builtin_skill_ids]
     history = [
         public(row, "role content")
@@ -245,6 +270,7 @@ async def create_run(
         return [row for row in results if row["document_id"] in ready_ids]
 
     from research_agent.agent import AgentRequest
+    from research_agent.agent.task_state import TaskState
 
     workspace = settings.data_dir.resolve() / "workspaces" / user.id / conversation_id
     workspace.mkdir(parents=True, exist_ok=True)
@@ -264,7 +290,41 @@ async def create_run(
         workspace=workspace,
         settings=settings,
         knowledge_search=search_knowledge,
+        previous_task=TaskState(**saved.state) if saved else None,
+        resume_task=body.resume_task,
+        document_ids=body.document_ids,
+        skill_ids=body.skill_ids,
+        disabled_builtin_skill_ids=body.disabled_builtin_skill_ids,
     )
+
+    def restore_resources(task: TaskState) -> set[str]:
+        with session_factory() as session:
+            ready_ids = set(session.scalars(select(Document.id).where(
+                Document.user_id == owner_id, Document.status == "ready",
+            )))
+            if not body.document_ids:
+                agent_request.documents = [
+                    task_document(session.get(Document, doc_id))
+                    for doc_id in task.document_ids if doc_id in ready_ids
+                ]
+            if not body.skill_ids:
+                agent_request.skill_ids = []
+                for skill_id in task.skill_ids:
+                    if skill_id.startswith("builtin:"):
+                        agent_request.skill_ids.append(skill_id)
+                        continue
+                    skill = session.get(Skill, skill_id)
+                    if skill and skill.user_id == owner_id:
+                        agent_request.skills.append(task_skill(session, skill))
+                        agent_request.skill_ids.append(skill_id)
+            disabled = list(dict.fromkeys(
+                task.disabled_builtin_skill_ids + agent_request.disabled_builtin_skill_ids
+            ))
+            agent_request.disabled_builtin_skill_ids = disabled
+            agent_request.skills = [skill for skill in agent_request.skills if skill.get("id") not in disabled]
+            return ready_ids
+
+    agent_request.restore_resources = restore_resources
 
     async def ask_user(values: dict):
         return await request.app.state.jobs.ask(run.id, agent_request, values)
@@ -316,13 +376,18 @@ async def answer_question(
     if future is None or future.done():
         raise HTTPException(409, "等待状态已失效，请重新提交任务")
     question.answer, question.status = answer, "answered"
+    clarification = f"补充信息（{question.question}）：{answer}"
     db.add(
         Message(
             conversation_id=run.conversation_id,
             role="user",
-            content=f"补充信息（{question.question}）：{answer}",
+            content=clarification,
         )
     )
+    task = db.get(ConversationTask, run.conversation_id)
+    if task and task.run_id == run_id:
+        requirements = list(dict.fromkeys([*task.state.get("requirements", []), clarification]))
+        task.state = {**task.state, "requirements": requirements}
     db.commit()
     future.set_result(answer)
     return {"ok": True}

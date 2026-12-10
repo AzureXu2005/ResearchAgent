@@ -26,6 +26,7 @@ from research_agent.models import (
     Artifact,
     Clarification,
     Conversation,
+    ConversationTask,
     Document,
     Message,
     Run,
@@ -59,6 +60,9 @@ class JobManager:
             ):
                 run.status = "interrupted"
                 run.error = "服务重启中断了任务，请重新提交。"
+                task = db.get(ConversationTask, run.conversation_id)
+                if task and task.run_id == run.id:
+                    task.state = {**task.state, "status": "interrupted"}
                 db.add(RunEvent(run_id=run.id, data={"type": "error", "message": run.error}))
                 db.add(RunEvent(run_id=run.id, data={"type": "done", "status": "interrupted"}))
             for question in db.scalars(
@@ -127,6 +131,22 @@ class JobManager:
             if run:
                 run.status, run.error = status, error
                 db.commit()
+
+    def save_task_state(self, run_id, request, state):
+        with self.sessions() as db:
+            run = db.get(Run, run_id)
+            if (
+                not run or run.status not in {"running", "waiting"}
+                or run.conversation_id != request.conversation_id or run.user_id != request.user_id
+            ):
+                return
+            row = db.get(ConversationTask, run.conversation_id)
+            if row is None:
+                row = ConversationTask(conversation_id=run.conversation_id)
+                db.add(row)
+            row.run_id = run_id
+            row.state = state.snapshot()
+            db.commit()
 
     @asynccontextmanager
     async def track_api_usage(self, run_id, phase):
@@ -204,9 +224,11 @@ class JobManager:
         failed = False
         completed = False
         failure_message = None
+        terminal_status = "failed"
         try:
             async with self.semaphore:
                 self.set_run(run_id, "running")
+                request.persist_task = lambda state: self.save_task_state(run_id, request, state)
                 from research_agent.agent import run_agent
 
                 runner = self.runner or run_agent
@@ -221,7 +243,6 @@ class JobManager:
                         elif kind == "error":
                             failed = True
                             failure_message = str(event.get("message", "任务失败"))
-                            self.set_run(run_id, "failed", failure_message)
                         elif kind == "context":
                             with self.sessions() as db:
                                 conversation = db.get(Conversation, request.conversation_id)
@@ -230,21 +251,17 @@ class JobManager:
                                 db.commit()
                             continue
                         elif kind == "artifact":
-                            event = self.save_artifact(request, event)
+                            event = self.save_artifact(request, event, run_id=run_id)
                         self.emit(run_id, event)
                 if not failed and not text_parts:
                     raise ValueError("模型没有返回有效回答，请重试。")
-                self.set_run(
-                    run_id,
-                    "failed" if failed else "completed",
-                    failure_message if failed else None,
-                )
                 completed = not failed
+                terminal_status = "completed" if completed else "failed"
         except asyncio.CancelledError:
-            self.set_run(run_id, "cancelled", "任务已取消")
+            terminal_status, failure_message = "cancelled", "任务已取消"
             self.emit(run_id, {"type": "status", "stage": "cancelled", "message": "任务已取消"})
         except TimeoutError:
-            self.set_run(run_id, "failed", "服务请求超时，已保存本轮可用结果与执行轨迹。")
+            failure_message = "服务请求超时，已保存本轮可用结果与执行轨迹。"
             self.emit(
                 run_id, {"type": "error", "message": "服务请求超时，已保存本轮可用结果与执行轨迹。"}
             )
@@ -252,13 +269,21 @@ class JobManager:
             # Provider exception strings can contain credentials, prompts, or URLs.
             # Only log exception class; never return raw provider errors to the browser.
             logger.warning("Agent run failed", extra={"run_id": run_id}, exc_info=False)
-            self.set_run(run_id, "failed", "任务执行失败，请检查服务配置或稍后重试。")
+            failure_message = "任务执行失败，请检查服务配置或稍后重试。"
             self.emit(
                 run_id, {"type": "error", "message": "任务执行失败，请检查服务配置或稍后重试。"}
             )
         finally:
             with self.sessions() as db:
                 run = db.get(Run, run_id)
+                run.status, run.error = terminal_status, failure_message
+                task = db.get(ConversationTask, request.conversation_id)
+                if task and task.run_id == run_id:
+                    if run.status == "completed" and request.task_finished:
+                        status = "open" if task.state.get("pending") else "completed"
+                    else:
+                        status = "interrupted"
+                    task.state = {**task.state, "status": status}
                 if text_parts:
                     suffix = (
                         "\n\n> 本次任务未完成，以上为部分输出。"
@@ -391,7 +416,7 @@ class JobManager:
                     row.status = "cancelled"
                     db.commit()
 
-    def save_artifact(self, request, event):
+    def save_artifact(self, request, event, *, run_id=None):
         content = str(event.get("content", ""))
         if len(content) > MAX_ARTIFACT_CHARS:
             raise ValueError("生成文件过大")
@@ -446,8 +471,8 @@ class JobManager:
                 content=content,
             )
             db.add(artifact)
-            db.commit()
-            return {
+            db.flush()
+            result = {
                 "type": "artifact",
                 "id": artifact.id,
                 "name": name,
@@ -455,6 +480,14 @@ class JobManager:
                 "url": f"/api/artifacts/{artifact.id}",
                 **({"preview_url": preview_url} if preview_url else {}),
             }
+            if request.task and run_id:
+                task = db.get(ConversationTask, request.conversation_id)
+                if task and task.run_id == run_id:
+                    entry = {key: result[key] for key in ("id", "name", "media_type", "url")}
+                    request.task.artifacts.append(entry)
+                    task.state = {**task.state, "artifacts": list(request.task.artifacts)}
+            db.commit()
+            return result
 
     async def ingest(self, document_id: str):
         try:

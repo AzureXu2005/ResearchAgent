@@ -23,14 +23,16 @@ class DocumentReader:
         return offset
 
     def closed(self, documents: list[dict]) -> bool:
-        return (
-            self.limit_reached
-            or self.empty_reads >= 3
-            or (
-                bool(documents)
-                and all(self.next_unread(d["id"], 0) >= len(d["text"]) for d in documents)
-            )
-        )
+        return self.closure_reason(documents) is not None
+
+    def closure_reason(self, documents: list[dict]) -> str | None:
+        if documents and all(self.next_unread(d["id"], 0) >= len(d["text"]) for d in documents):
+            return "all_read"
+        if self.limit_reached:
+            return "window_limit"
+        if self.empty_reads >= 3:
+            return "no_progress"
+        return None
 
     def read(self, document: dict, args: dict, window: int) -> dict:
         document_id, text = document["id"], document["text"]
@@ -76,8 +78,6 @@ class DocumentReader:
         ranges.append((start, end))
         ranges.sort()
         next_offset = self.next_unread(document_id, end)
-        if self.limit_reached and next_offset < total:
-            result["notice"] = "已到本角色的聚焦阅读额度，请先用已读片段完成分析。"
         return {
             **result,
             "text": text[start:end],

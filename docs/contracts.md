@@ -27,7 +27,11 @@ POST `/auth/register` {email,password,name}; POST `/auth/login` {email,password}
 GET `/health` public readiness {status,services:{model:boolean,knowledge:boolean}}.
 GET/POST `/conversations`; POST body {title?}; GET `/conversations/{id}` returns {id,title,messages:[{id,role,content,created_at}],artifacts:[{id,name,media_type,url}],active_run:object|null}.
 DELETE `/conversations/{id}`.
-POST `/conversations/{id}/runs` {message,document_ids:[],skill_ids:[]} -> {id,status}.
+GET `/conversations/{id}/task` returns the latest saved research task or null. The
+snapshot includes goal, requirements, constraints, step reports, active step, pending
+steps, sources with stable identifiers, artifacts, and status.
+Each active or pending step contains `task` and `assignee`.
+POST `/conversations/{id}/runs` {message,document_ids:[],skill_ids:[],resume_task?:boolean} -> {id,status}.
 GET `/runs/{id}/events?after=0` SSE. data: event JSON with type and seq, replayable. GET `/runs/{id}` -> {id,status,error}. POST `/runs/{id}/cancel`.
 GET `/documents` -> array {id,name,scope,status,error,created_at,chunk_count}; POST multipart `/documents` fields files (multiple), scope (knowledge|attachment); result array.
 POST `/documents/{id}/index` retries indexing; DELETE `/documents/{id}`; GET `/documents/{id}/download`.

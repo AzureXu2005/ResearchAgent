@@ -69,6 +69,13 @@ class RunEvent(Base):
     data: Mapped[dict] = mapped_column(JSON)
 
 
+class ConversationTask(Base):
+    __tablename__ = "conversation_tasks"
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id"), primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id"))
+    state: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
 class Clarification(Base):
     __tablename__ = "clarifications"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)

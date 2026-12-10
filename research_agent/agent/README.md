@@ -11,6 +11,12 @@ the Agents SDK. Within each step, the supervisor observes tool results and can c
 queries, read sources, delegate, or stop. Each step returns its report and revised
 pending steps together. If the step does not return a valid update, the planner can
 recover the remaining plan from the report and source excerpts.
+
+Each step records its assignee. Multi-paper analysis starts with `deep_analysis`
+and complex evidence discovery starts with `investigate` when the router selects
+that work. The runtime dispatches assigned steps directly and passes their findings
+to the next planning or synthesis call. Simple lookups and the final answer remain
+with the supervisor. Saved string-only steps are read as supervisor steps.
 Steps, planning updates, and tool calls appear in the execution trace. The supervisor
 delivers the final answer from the reports, sources, and artifact references. Everyday
 questions use a shorter tool-capable flow.
@@ -35,6 +41,8 @@ reads attached documents and may search when the task requires it), and `synthes
 turn and search budgets and cannot delegate further. Unexpected sub-agent failures are converted
 into actionable messages that name the specialist and the exception type, and are
 logged server-side for diagnosis.
+Review requires one to three specific claims with their impact on the conclusion.
+Synthesis requires a named independent deliverable and produces that artifact.
 
 The supervisor's search and tool usage accumulates across plan steps. Each delegation
 starts with fresh search, reserve, fetch, and tool-call counters. The run shares its
@@ -62,11 +70,19 @@ never reporting a partially read table as a conclusion. Diagram requests always
 deliver an SVG artifact; when the self-hosted draw.io MCP is configured an editable
 `.drawio` file is added as an optional enhancement, and MCP failures fall back to SVG.
 
+When the reader closes, `read_document` stays registered for the SDK session and
+returns `reading_closed` and `unread_content`. An extra call returns the same
+closure status without exposing another window. The model can finish from the
+already-read excerpts and report uncovered sections.
+
 `ask_user` pauses the current SDK function call and preserves its context. The user
 chooses 2–3 suggested options or types a freeform reply. Only material blockers justify
 a question; maximum three per run. Waiting time does not consume the active execution
-budget. A server restart interrupts a waiting run explicitly; it does not pretend to
-resume an in-memory model call. Original questions, answers, and trace remain persisted.
+budget. A server restart marks the run interrupted. A subsequent message such as
+「继续」 starts a fresh SDK run from the saved task, including completed steps,
+pending work, user constraints, references and excerpts, and saved artifacts. An
+interrupted step starts again from its beginning. Long-history compaction leaves
+the task snapshot available separately from the conversation summary.
 
 Search candidates receive a source ID. `assess_source` records direct, partial, excluded,
 or uncertain relevance, matched/unmet constraints and reason. Direct relevance cannot

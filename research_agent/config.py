@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     qdrant_url: str = ""
     qdrant_api_key: str = ""
     qdrant_collection: str = "research_documents"
+    qdrant_memory_collection: str = "research_memories"
+    memory_similarity_threshold: float = Field(default=0.35, ge=0, le=1)
     embedding_base_url: str = ""
     embedding_api_key: str = ""
     embedding_model: str = ""

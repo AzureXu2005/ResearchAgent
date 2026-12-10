@@ -28,16 +28,30 @@ TEXT_ATTACHMENT_SUFFIXES = (".py", ".md", ".txt", ".json", ".csv", ".tex", ".htm
 MAX_TEXT_ATTACHMENT_CHARS = 100_000
 
 
-# 一轮请求的工具容器；主管与子 Agent 共享实例，因此共享预算、证据和产物。
+# 每次委派建立独立工具作用域，来源、缓存及产物仍由同一个研究任务共享。
 class RunTools:
-    def __init__(self, request, queue: asyncio.Queue):
+    def __init__(self, request, queue: asyncio.Queue, *, parent: "RunTools | None" = None):
         self.request = request
         self.queue = queue
-        self.provider = SearchProvider(request.settings)
-        # sources 是可引用来源账本，不是长期记忆；artifacts 暂存交给外层保存的产物事件。
-        self.sources: dict[str, dict] = {}
-        self.artifacts: list[dict] = []
-        # 调用总数、搜索数、委派数分别计数；附件阅读数用于提醒先读用户已提供的资料。
+        self._run = parent._run if parent else self
+        if self._run is self:
+            self.provider = SearchProvider(request.settings)
+            self.sources: dict[str, dict] = {}
+            self.artifacts: list[dict] = []
+            self._pages: dict[str, dict] = {}
+            self.scratch = ScratchSpace(request.workspace)
+            self.scratch_calls = 0
+            self.delegations = 0
+            self.cache = {}
+            self._arxiv_lock = asyncio.Lock()
+            self._arxiv_last = 0.0
+        else:
+            self.provider = self._run.provider
+            self.sources = self._run.sources
+            self.artifacts = self._run.artifacts
+            self._pages = self._run._pages
+            self.scratch = self._run.scratch
+            self.cache = self._run.cache
         self.calls = 0
         self.search_calls = 0
         self._reserve_gaps: set[str] = set()
@@ -47,17 +61,9 @@ class RunTools:
         self.new_works = 0
         self.search_finished = False
         self.fetch_calls = 0
-        self._pages: dict[str, dict] = {}
-        self.scratch = ScratchSpace(request.workspace)
-        self.scratch_calls = 0
-        self.delegations = 0
         self.document_reads = 0
         self.reader = DocumentReader()
-        # 相同工具名和参数的网络结果在本轮复用；arXiv 锁控制请求间隔。
-        self.cache = {}
         self._search_notice_sent = False
-        self._arxiv_lock = asyncio.Lock()
-        self._arxiv_last = 0.0
 
     # 合并检索/阅读结果，按 URL 或“文档ID:片段位置”去重，并分配 S1、S2 等来源编号。
     def remember(self, values: list[dict]) -> list[dict]:
@@ -188,7 +194,7 @@ class RunTools:
         error = False
         try:
             if self.calls > self.request.settings.agent_tool_call_limit:
-                raise ValueError("本轮工具调用已达上限，请使用已有证据完成并注明缺口。")
+                raise ValueError("当前 Agent 工具调用已达上限，请使用已有证据完成并注明缺口。")
             if argument_error:
                 raise ValueError(argument_error)
             search = name in SEARCH_TOOLS
@@ -267,9 +273,9 @@ class RunTools:
     # 工具分发层只允许预先实现的能力，不提供任意命令执行或任意文件路径访问。
     async def dispatch(self, name: str, args: dict, *, reader: DocumentReader | None = None):
         if name in SCRATCH_TOOLS:
-            if self.request.general_task or self.scratch_calls >= MAX_CALLS:
+            if self.request.general_task or self._run.scratch_calls >= MAX_CALLS:
                 raise ValueError("本轮临时处理工具不可用或已达到调用上限。")
-            self.scratch_calls += 1
+            self._run.scratch_calls += 1
             return self.scratch.run(name, **args)
         if name == "finish_search":
             self.search_finished = True
@@ -306,10 +312,10 @@ class RunTools:
             )
         if name == "search_arxiv":
             # arXiv asks clients to space requests by at least three seconds.
-            async with self._arxiv_lock:
+            async with self._run._arxiv_lock:
                 now = asyncio.get_running_loop().time()
-                await asyncio.sleep(max(0, 3 - (now - self._arxiv_last)))
-                self._arxiv_last = asyncio.get_running_loop().time()
+                await asyncio.sleep(max(0, 3 - (now - self._run._arxiv_last)))
+                self._run._arxiv_last = asyncio.get_running_loop().time()
                 results = self.remember(
                     await self.provider.arxiv(args["query"], args.get("count", 5))
                 )
@@ -459,9 +465,7 @@ class RunTools:
 
         task_type = args.get("task_type")
         task = str(args.get("task", "")).strip()
-        # Each specialist gets exactly the tools its role needs. Read-only roles share
-        # the request-scoped tools but can never delegate, ask the user, or create
-        # artifacts. The reviewer may read attached originals but must not search.
+        # Read-only specialists cannot delegate, ask the user, or create artifacts.
         read_only_deny = {"delegate_task", "ask_user"}
         reviewer_deny = read_only_deny | {
             "assess_source",
@@ -494,9 +498,11 @@ class RunTools:
             raise ValueError("task_type 必须是 investigate、review、deep_analysis 或 synthesize。")
         if not 1 <= len(task) <= 4000:
             raise ValueError("委派任务描述需为 1–4000 字符，请写明目标、范围与要求。")
-        if self.delegations >= self.request.settings.agent_delegation_limit:
+        if self.request.stop_research:
+            raise ValueError("已到任务时间边界，请根据已有证据收尾。")
+        if self._run.delegations >= self.request.settings.agent_delegation_limit:
             raise ValueError("本轮委派次数已达上限，请自行完成剩余工作。")
-        self.delegations += 1
+        self._run.delegations += 1
         role_prompt, max_turns, deny, allow_artifacts = mapping[task_type]
         # 子角色接收明确子任务与来源账本；不直接继承主管全部 SDK 消息历史。
         content = (
@@ -505,7 +511,7 @@ class RunTools:
             + "\n\n当前已取得的证据（来源账本节选，供参考；可在需要时重新调用工具核实）：\n"
             + self.ledger(800)
         )
-        tools = None if deny is None else self
+        tools = RunTools(self.request, self.queue, parent=self)
         try:
             output = await call_role(
                 self.request,
@@ -553,7 +559,7 @@ class RunTools:
         definitions = [
             (
                 "finish_search",
-                "当关键问题已覆盖，或下一次搜索不会实质改变答案时，结束候选检索。仍可读取原文和附件。",
+                "当当前步骤的关键问题已覆盖时，结束该步骤的候选检索。仍可读取原文和附件。",
                 {
                     "type": "object",
                     "properties": {
@@ -835,17 +841,21 @@ class RunTools:
 
     # 将声明转换为 SDK FunctionTool；这里的 handler 是模型调用工具时真正执行的回调。
     def functions(
-        self, allow_artifacts: bool = True, *, max_turns: int | None = None
+        self, allow_artifacts: bool = True, *, max_turns: int | None = None,
+        reader: DocumentReader | None = None,
     ) -> list[FunctionTool]:
         registered = []
         focused_reading = self.request.search_scope == "focused" and not self.request.read_full_documents
-        reader = DocumentReader(max_windows=6 if focused_reading else None)
+        reader = reader or DocumentReader(max_windows=6 if focused_reading else None)
 
         def search_enabled(context, agent):
             return not self.search_closed
 
         def delegation_enabled(context, agent):
-            return not self.request.stop_research
+            return (
+                not self.request.stop_research
+                and self._run.delegations < self.request.settings.agent_delegation_limit
+            )
 
         def read_enabled(context, agent):
             if max_turns is not None and max_turns > 1:

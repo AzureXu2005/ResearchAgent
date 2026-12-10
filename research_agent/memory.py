@@ -12,217 +12,97 @@
 
 import json
 import re
+from bisect import bisect_left
 from uuid import uuid4
 
-# SQLAlchemy 查询构造函数
 from sqlalchemy import select
 
-# 长期记忆表和记忆来源表
 from research_agent.models import Memory, MemoryProvenance
 
+MIN_USEFUL_SCORE = 70
+_SENSITIVE = re.compile(r"密码|密钥|身份证|住址|手机号|病史|我患|secret|api.?key|password", re.I)
+_TEMPORARY = re.compile(
+    r"本[轮次]|这[轮次回]|这一次|仅此一次|(?:本|这个|这段)(?:对话|会话)"
+    r"|\b(?:this (?:time|task|turn|reply|answer|request|conversation|chat)"
+    r"|for now|today|one[- ]off)\b",
+    re.I,
+)
+_STANDING_PREFERENCE = re.compile(
+    r"长期|一直|一律|以后|今后|每次|默认|通常|习惯|偏好|倾向|总是|始终|固定|记住"
+    r"|\b(?:always|usually|prefer|by default|from now on|in future|remember)\b",
+    re.I,
+)
+_CLAUSE_BREAK = re.compile(r"[，。！？；,!?;\n]|\.(?=\s|$)")
 
-def remember_explicit(
-    sessions,
-    user_id: str,
-    user_text: str,
-    items: list[dict]
-) -> int:
-    """
-    验证候选长期记忆，并保存到数据库。
 
-    Args:
-        sessions: SQLAlchemy Session 工厂
-        user_id: 当前用户 ID
-        user_text: 用户本次输入的原始文本
-        items: 上游提取出来的候选记忆列表
+def _fingerprint(text: str) -> str:
+    return re.sub(r"\s+", "", text).casefold()
 
-    Returns:
-        int: 本次成功新增的记忆数量
-    """
 
-    # 记录本次新增的记忆数量
+def _has_durable_evidence(user_text: str, evidence: str) -> bool:
+    # Check the surrounding clause as well as the exact quote so trimming the phrase
+    # "this time" from the model's evidence cannot promote a temporary request.
+    boundaries = [match.start() for match in _CLAUSE_BREAK.finditer(user_text)]
+    for match in re.finditer(re.escape(evidence), user_text):
+        left = bisect_left(boundaries, match.start())
+        right = bisect_left(boundaries, match.end())
+        start = boundaries[left - 1] + 1 if left else 0
+        end = boundaries[right] if right < len(boundaries) else len(user_text)
+        if not _TEMPORARY.search(user_text[start:end]):
+            return True
+    return False
+
+
+def remember_explicit(sessions, user_id: str, user_text: str, items: list[dict]) -> int:
+    """Persist scored candidates backed by explicit, durable user evidence."""
     saved = 0
-
-    # 创建数据库会话
-    # with 退出时会关闭 Session
     with sessions() as db:
-
-        # 查询当前用户已有的全部长期记忆
-        existing = db.scalars(
-            select(Memory).where(
-                Memory.user_id == user_id
-            )
+        existing = db.execute(
+            select(Memory, MemoryProvenance)
+            .outerjoin(MemoryProvenance, Memory.id == MemoryProvenance.memory_id)
+            .where(Memory.user_id == user_id)
         ).all()
-
-        # 构建已有记忆内容的指纹集合
-        #
-        # re.sub(r"\s+", "", ...)：
-        # 删除所有空白字符，包括空格、换行、制表符
-        #
-        # casefold()：
-        # 统一大小写，便于不区分大小写比较
-        #
-        # 例如：
-        # "I Like Python" -> "ilikepython"
-        # "I like python" -> "ilikepython"
-        normalized = {
-            re.sub(r"\s+", "", m.content).casefold()
-            for m in existing
-        }
-
-        # 查询已经保存的记忆来源证据
-        #
-        # 使用 JOIN 关联 Memory 和 MemoryProvenance
-        # 只提取当前用户的记忆类别及其来源文本
+        normalized = {_fingerprint(row.content) for row, _ in existing}
         evidence_keys = {
-            (
-                kind,
-                re.sub(r"\s+", "", evidence).casefold()
-            )
-            for kind, evidence in db.execute(
-                select(
-                    Memory.kind,
-                    MemoryProvenance.evidence
-                )
-                .join(
-                    MemoryProvenance,
-                    Memory.id == MemoryProvenance.memory_id
-                )
-                .where(
-                    Memory.user_id == user_id
-                )
-            )
+            (row.kind, _fingerprint(provenance.evidence))
+            for row, provenance in existing if provenance
         }
-
-        # 每次最多处理 3 条候选记忆
         for item in items[:3]:
-
-            # 从候选记忆中提取三个字段
-            #
-            # kind：记忆类型
-            # content：整理后的记忆内容
-            # evidence：用户原话中的证据
-            #
-            # 如果字段不存在，默认返回空字符串
-            kind, content, evidence = (
-                item.get(k, "")
-                for k in ("kind", "content", "evidence")
-            )
-
-            # ========== 第一层：规则校验 ==========
-
+            kind, content, evidence = (item.get(key) for key in ("kind", "content", "evidence"))
+            score = item.get("useful_score")
             if (
-                # 只允许保存三种长期记忆
-                kind not in {
-                    "preference",
-                    "project",
-                    "direction"
-                }
-
-                # content 和 evidence 必须是字符串
-                or not all(
-                    isinstance(v, str)
-                    for v in (content, evidence)
-                )
-
-                # 证据长度必须在 4~1000 字符之间
-                or not 4 <= len(evidence) <= 1000
-
-                # 证据必须原样出现在用户输入中
-                # 防止 LLM 生成无法溯源的证据
-                or evidence not in user_text
-
-                # 记忆内容去除首尾空白后
-                # 长度必须在 1~500 字符之间
+                item.get("scope") != "long_term"
+                or type(score) is not int
+                or not MIN_USEFUL_SCORE <= score <= 100
+                or kind not in ("preference", "project", "direction")
+                or not isinstance(content, str)
+                or not isinstance(evidence, str)
                 or not 1 <= len(content.strip()) <= 500
-
-                # 每个用户最多保存 30 条记忆
+                or not 4 <= len(evidence) <= 1000
                 or len(existing) + saved >= 30
-
-                # 使用正则表达式过滤敏感信息
-                # 包含密码、密钥、身份证、住址、
-                # 手机号、病史等关键词
-                or re.search(
-                    r"密码|密钥|身份证|住址|手机号|病史|我患|secret|api.?key|password",
-                    content + evidence,
-                    re.I
-                )
-            ):
-                # 任意规则不满足，就跳过当前记忆
-                continue
-
-            # ========== 第二层：重复记忆检测 ==========
-
-            # 对候选记忆内容做标准化
-            fingerprint = re.sub(
-                r"\s+", "", content
-            ).casefold()
-
-            # 对记忆类别和来源证据做标准化
-            evidence_key = (
-                kind,
-                re.sub(r"\s+", "", evidence).casefold()
-            )
-
-            # 两种去重规则：
-            #
-            # 1. 记忆内容已经存在
-            # 2. 相同类别下，来源证据已经存在
-            #
-            # 满足任意一种，都跳过当前候选
-            if (
-                fingerprint in normalized
-                or evidence_key in evidence_keys
+                or _SENSITIVE.search(content + evidence)
+                or _TEMPORARY.search(evidence)
+                or (kind == "preference" and not _STANDING_PREFERENCE.search(evidence))
+                or not _has_durable_evidence(user_text, evidence)
             ):
                 continue
+            fingerprint = _fingerprint(content)
+            evidence_key = (kind, _fingerprint(evidence))
+            if fingerprint in normalized or evidence_key in evidence_keys:
+                continue
 
-            # ========== 第三层：保存记忆 ==========
-
-            # 创建 Memory 数据库记录
-            row = Memory(
-                user_id=user_id,
-                kind=kind,
-                content=content.strip()
-            )
-
-            # 添加到当前数据库 Session
+            row = Memory(user_id=user_id, kind=kind, content=content.strip())
             db.add(row)
-
-            # 将待处理的 INSERT 刷入数据库事务
-            # 使 row.id 等数据库生成字段可用
-            # 但此时还没有 commit
             db.flush()
-
-            # 创建记忆来源记录
-            db.add(
-                MemoryProvenance(
-                    # 关联刚刚创建的记忆
-                    memory_id=row.id,
-
-                    # 标记为自动生成的记忆
-                    source="automatic",
-
-                    # 记录用户原话中的证据
-                    evidence=evidence
-                )
-            )
-
-            # 更新本次操作中的去重集合
-            # 防止同一批次内出现重复记忆
+            db.add(MemoryProvenance(memory_id=row.id, source="automatic", evidence=evidence))
             normalized.add(fingerprint)
             evidence_keys.add(evidence_key)
-
-            # 新增数量加 1
             saved += 1
-
-        # 提交当前事务，将新增数据持久化
         db.commit()
-
-    # 返回实际新增的记忆数量
     return saved
 
 
-async def consolidate_memories(sessions, request):
+async def consolidate_memories(sessions, request) -> int:
     """
     整理当前用户的长期记忆。
 
@@ -256,11 +136,7 @@ async def consolidate_memories(sessions, request):
         # id：记忆唯一标识
         # kind：记忆类别
         # content：记忆内容
-        # automatic：是否存在对应的来源记录
-        #
-        # 注意：
-        # 这里用 provenance 是否存在判断 automatic，
-        # 并未检查 source 是否真的等于 automatic
+        # automatic：来源是否明确标记为自动记忆
         snapshot = {
             m.id: {
                 "id": m.id,
@@ -268,8 +144,8 @@ async def consolidate_memories(sessions, request):
                 "content": m.content,
 
                 "automatic": (
-                    db.get(MemoryProvenance, m.id)
-                    is not None
+                    (provenance := db.get(MemoryProvenance, m.id)) is not None
+                    and provenance.source == "automatic"
                 )
             }
             for m in rows
@@ -277,7 +153,7 @@ async def consolidate_memories(sessions, request):
 
     # 少于两条记忆时，不需要去重
     if len(snapshot) < 2:
-        return
+        return 0
 
     # ========== 2. 请求 LLM 识别重复记忆 ==========
 
@@ -321,7 +197,7 @@ async def consolidate_memories(sessions, request):
 
     # 检查 groups 是否为列表
     if not isinstance(groups, list):
-        return
+        return 0
 
     # ========== 3. 根据 LLM 建议执行去重 ==========
 
@@ -348,7 +224,8 @@ async def consolidate_memories(sessions, request):
             # 2. 是否已经被删除
             # 3. 待删除列表格式是否正确
             if (
-                keep not in snapshot
+                not isinstance(keep, str)
+                or keep not in snapshot
                 or keep in removed
                 or not isinstance(candidates, list)
             ):
@@ -395,6 +272,7 @@ async def consolidate_memories(sessions, request):
 
                     # 来源记录不存在
                     or not provenance
+                    or provenance.source != "automatic"
 
                     # 不属于当前用户
                     or row.user_id != request.user_id
@@ -459,3 +337,4 @@ async def consolidate_memories(sessions, request):
 
         # 提交所有删除操作
         db.commit()
+    return len(removed)

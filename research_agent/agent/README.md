@@ -5,28 +5,29 @@ This module uses **OpenAI Agents SDK** (`openai-agents`) with an explicit
 No OpenAI model key, Claude CLI, or Anthropic endpoint is required.
 OpenAI trace export is disabled; authenticated local trace events are stored in SQLite.
 
-There is no hardcoded stage pipeline. A single **supervisor agent (研究主管)** decides
-its own steps from task-type guidance in its instructions (single-paper reading, literature
-search, derivation, code, architecture diagram, comparison, general Q&A). It plans first,
-collects evidence directly through the scoped tools, and must self-review numbers and
-claims against the evidence before delivering the final answer. Only the supervisor's
-output becomes the assistant message; every tool call and delegated sub-task stays
-available in the execution trace.
+Research tasks use **Plan-and-Execute**. The planner proposes an ordered set of steps
+from the user request and available context. The runtime executes one step at a time in
+the Agents SDK. Within each step, the supervisor observes tool results and can change
+queries, read sources, delegate, or stop. After each step, the planner receives its
+report and a source excerpt and can retain, reorder, add, or remove pending steps.
+Steps, planning updates, and tool calls appear in the execution trace. The supervisor
+delivers the final answer from the reports, sources, and artifact references. Everyday
+questions use a shorter tool-capable flow.
 
 Specialist roles remain as optional, bounded delegations via the `delegate_task` tool:
 `investigate` (文献搜寻与证据检索, search plus document reading), `review` (独立复核,
 may read attached originals but never searches), `deep_analysis` (研读论文与方法论述,
 reads attached documents and may search when the task requires it), and `synthesize`
 (整理资料, artifact creation only). Each delegation is a fresh SDK session with its own
-turn budget and cannot delegate further. Unexpected sub-agent failures are converted
+turn and search budgets and cannot delegate further. Unexpected sub-agent failures are converted
 into actionable messages that name the specialist and the exception type, and are
 logged server-side for diagnosis.
 
-Budget awareness: the supervisor's instructions are re-rendered on every model call and
-include the live remaining model turns, search calls and tool calls, so it can plan how
-to spend them (Codex-style budgeted autonomy). Exhausting the turn budget triggers one
-tool-free finalization call over the evidence collected so far; the search budget stops
-new retrieval and asks the agent to conclude from existing evidence.
+The supervisor's search and tool usage accumulates across plan steps. Each delegation
+starts with fresh search, reserve, fetch, and tool-call counters. The run shares its
+source ledger, artifacts, cache, time limit, and delegation limit. A cached result
+uses no search quota. Budget information is refreshed before each model call. An
+executor that reaches its turn limit gets one tool-free pass over the evidence.
 
 Tools are explicit function tools: public search/fetch, scoped document reading,
 Qdrant retrieval, selected skill reading, source relevance assessment, necessary user
@@ -60,10 +61,14 @@ relevant to the current question are loaded (keyword ranking, combined with embe
 similarity when an embedding service is configured), so long conversations no longer
 depend solely on lossy summarization. Recent exchanges are still kept verbatim and older
 ones are semantically compacted in bounded batches; original messages remain in the
-database. Long-term memory is user-managed, scoped and budgeted (latest entries, 6000
-characters).
+database. Cross-conversation memory is stored in SQL for management and synchronized
+to a separate tenant-filtered Qdrant collection for cosine similarity retrieval.
+Automatic candidates require verifiable user evidence, a cross-task scope, and a
+future-utility score of at least 70. Retrieval injects at most eight matching records
+within 6000 content characters. A keyword similarity fallback handles missing or
+unavailable vector services.
 
-Each role has bounded turns; tools have 90 calls per run, providers retry transient
+Each role has bounded turns. Tool calls default to 90 per agent scope. Providers retry transient
 errors at most three times, model requests retry twice. Active workflow timeout is
 configurable. Failures do not discard the conversation or crash the API.
 

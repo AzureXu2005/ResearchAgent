@@ -5,7 +5,7 @@ import json
 import math
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any, TypeVar
+from typing import TypeVar
 from urllib.parse import urlparse
 from uuid import NAMESPACE_URL, uuid5
 
@@ -55,10 +55,15 @@ def _tenant_filter(user_id: str, document_id: str | None = None) -> models.Filte
     return models.Filter(must=conditions)
 
 
-class KnowledgeStore:
-    def __init__(self, settings: Settings):
+TENANT_INDEX = models.KeywordIndexParams(type=models.KeywordIndexType.KEYWORD, is_tenant=True)
+
+
+class QdrantStore:
+    payload_indexes = {"user_id": TENANT_INDEX}
+
+    def __init__(self, settings: Settings, collection: str):
         self.settings = settings
-        self.collection = settings.qdrant_collection
+        self.collection = collection
 
     def _check_config(self, *, embeddings: bool = True) -> None:
         if not self.settings.qdrant_url or not self.settings.qdrant_api_key:
@@ -131,15 +136,7 @@ class KnowledgeStore:
             raise ValueError("Qdrant 集合维度不匹配，请使用新集合或保持原嵌入模型及维度。")
         if vectors.distance != models.Distance.COSINE:
             raise ValueError("Qdrant 集合必须使用 Cosine 距离，请配置新集合。")
-        indexes: dict[str, Any] = {
-            "user_id": models.KeywordIndexParams(
-                type=models.KeywordIndexType.KEYWORD, is_tenant=True
-            ),
-            "document_id": models.PayloadSchemaType.KEYWORD,
-            "embedding_model": models.PayloadSchemaType.KEYWORD,
-            "ready": models.PayloadSchemaType.BOOL,
-        }
-        for field, schema in indexes.items():
+        for field, schema in self.payload_indexes.items():
             if field not in info.payload_schema:
                 await _retry(
                     lambda field=field, schema=schema: client.create_payload_index(
@@ -194,6 +191,18 @@ class KnowledgeStore:
                         "嵌入服务返回格式或向量维度异常，请核对 EMBEDDING_DIMENSIONS。"
                     ) from exc
         return vectors
+
+
+class KnowledgeStore(QdrantStore):
+    payload_indexes = {
+        **QdrantStore.payload_indexes,
+        "document_id": models.PayloadSchemaType.KEYWORD,
+        "embedding_model": models.PayloadSchemaType.KEYWORD,
+        "ready": models.PayloadSchemaType.BOOL,
+    }
+
+    def __init__(self, settings: Settings):
+        super().__init__(settings, settings.qdrant_collection)
 
     async def upsert(self, user_id: str, document_id: str, name: str, chunks: list[Chunk]) -> None:
         self._check_config()

@@ -29,7 +29,7 @@ def request_data(tmp_path):
     )
 
 
-async def test_supervisor_decides_steps_and_answer_is_released(request_data, monkeypatch):
+async def test_supervisor_replans_using_step_results_before_releasing_answer(request_data, monkeypatch):
     from research_agent.agent import prompts
 
     calls = []
@@ -44,20 +44,41 @@ async def test_supervisor_decides_steps_and_answer_is_released(request_data, mon
         deny=frozenset(),
     ):
         calls.append(role_prompt)
-        if len(calls) == 1:
+        if role_prompt == prompts.SKILL_ROUTER:
             return '{"mode":"research","skills":[],"diagram":false}'
+        if role_prompt == prompts.PLANNER:
+            if calls.count(prompts.PLANNER) == 1:
+                return '{"steps":["查找论文 A", "阅读论文 A 的旧版"]}'
+            if calls.count(prompts.PLANNER) == 2:
+                assert "发现正式版本 B" in content
+                assert "阅读论文 A 的旧版" in content
+                return '{"steps":["核对正式版本 B"]}'
+            assert "已核对 B 的实验设置" in content
+            return '{"steps":[]}'
+        if role_prompt == prompts.EXECUTOR:
+            assert tools is not None
+            if calls.count(prompts.EXECUTOR) == 1:
+                assert content.endswith("查找论文 A")
+                return "发现正式版本 B"
+            assert content.endswith("核对正式版本 B")
+            return "已核对 B 的实验设置"
+        assert role_prompt == prompts.SUPERVISOR and tools is None
+        assert "已核对 B 的实验设置" in content
         return "自主完成的研究答案"
 
     monkeypatch.setattr("research_agent.agent.runtime.call_role", fake_role)
     events = [event async for event in run_agent(request_data)]
-    assert len(calls) == 2
-    assert calls[0] == prompts.SKILL_ROUTER
-    assert calls[1] == prompts.SUPERVISOR
+    assert calls == [
+        prompts.SKILL_ROUTER, prompts.PLANNER, prompts.EXECUTOR,
+        prompts.PLANNER, prompts.EXECUTOR, prompts.PLANNER, prompts.SUPERVISOR,
+    ]
     assert [event["text"] for event in events if event["type"] == "delta"] == ["自主完成的研究答案"]
     assert events[-1] == {"type": "done"}
     assert [event["stage"] for event in events if event["type"] == "status"] == [
         "routing",
         "supervising",
+        "executing",
+        "executing",
     ]
 
 
@@ -766,7 +787,7 @@ async def test_deep_analysis_delegation_can_read_documents(request_data, monkeyp
     role_prompt, max_turns, passed_tools, deny = calls[0]
     assert role_prompt == prompts.DEEP_ANALYSIS
     assert max_turns == 12
-    assert passed_tools is tools
+    assert passed_tools is not tools and passed_tools.sources is tools.sources
     assert deny == {"delegate_task", "ask_user"}
 
 
@@ -783,8 +804,49 @@ async def test_review_delegation_may_read_documents_but_not_search(request_data,
     tools = RunTools(request_data, asyncio.Queue())
     await tools.dispatch("delegate_task", {"task_type": "review", "task": "核对草稿数字"})
     _, passed_tools, deny = calls[0]
-    assert passed_tools is tools
+    assert passed_tools is not tools and passed_tools.sources is tools.sources
     assert "search_web" in deny and "read_document" not in deny and "delegate_task" in deny
+
+
+async def test_search_quota_is_fresh_per_delegation_even_for_the_same_specialist(
+    request_data, monkeypatch,
+):
+    from research_agent.agent import prompts, runtime
+
+    request_data.settings.agent_search_call_limit = 1
+    request_data.settings.agent_search_reserve = 0
+    supervisor = RunTools(request_data, asyncio.Queue())
+    queries = []
+    scopes = []
+
+    async def search(query, count):
+        queries.append(query)
+        return [{"url": f"https://example.org/{query}", "title": query}]
+
+    async def investigate(request, role_prompt, content, max_turns, tools, **kwargs):
+        assert role_prompt == prompts.INVESTIGATOR
+        assert tools.search_calls == 0 and not tools.search_closed
+        scopes.append(tools)
+        cached = await tools.invoke("search_web", {"query": "shared"})
+        assert not cached["is_error"] and tools.search_calls == 0
+        result = await tools.invoke("search_web", {"query": f"topic{len(scopes)}"})
+        assert not result["is_error"] and tools.search_calls == 1
+        blocked = await tools.invoke("search_web", {"query": "over-limit"})
+        assert blocked["is_error"]
+        return "证据"
+
+    monkeypatch.setattr(supervisor.provider, "search", search)
+    monkeypatch.setattr(runtime, "call_role", investigate)
+    assert not (await supervisor.invoke("search_web", {"query": "shared"}))["is_error"]
+    for topic in ("A", "B"):
+        result = await supervisor.invoke(
+            "delegate_task", {"task_type": "investigate", "task": topic},
+        )
+        assert not result["is_error"]
+    assert scopes[0] is not scopes[1]
+    assert supervisor.search_calls == 1 and supervisor.search_closed
+    assert queries == ["shared", "topic1", "topic2"]
+    assert len(supervisor.sources) == 3
 
 
 async def test_delegation_failure_reports_specialist_and_exception_type(request_data, monkeypatch):

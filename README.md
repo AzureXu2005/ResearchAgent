@@ -8,8 +8,8 @@ ResearchAgent 是面向科研工作的网页助手。你可以从一个研究问
 - **继续研究和通用问答**。支持推导、代码示例和研究构想。需要补充关键信息时，助手会给出候选项，也接受自由输入。
 - **管理研究资料**。文档可用于本轮对话，也可加入个人知识库。支持上传 Markdown 或 ZIP 技能包，技能的 `description` 最长 1000 个字符。
 - **处理少量研究数据**。助手可以在会话临时目录中筛选题录、去重和统计。核心证据已覆盖或多次搜索无新增时，结束候选检索并核查关键原文。
-- **查看轨迹和下载产物**。在「执行轨迹」查看搜索、来源核查和工具结果。在「研究产物」下载生成的图形或文件。明确要求 Word 文件时，本地 DOCX MCP 会将回答导出为 `.docx`。
-- **延续个人偏好**。系统在回答结束后从用户本轮消息中提取明确的长期偏好、项目或研究方向。用户也可以在「长期记忆」中新增、编辑或删除条目。
+- **查看计划、轨迹和产物**。研究任务先制定计划，每步根据工具结果调整执行，随后按已取得的证据更新后续步骤。在「执行轨迹」可查看计划、搜索、来源核查和工具结果。「研究产物」提供文件下载。明确要求 Word 时，本地 DOCX MCP 会将回答导出为 `.docx`。
+- **延续个人偏好**。系统按对未来任务的帮助程度筛选明确的长期偏好、项目或研究方向，按本轮问题的相似度读取相关记忆。用户可以在「长期记忆」中新增、编辑或删除条目。
 
 ## 快速开始
 
@@ -55,11 +55,12 @@ npm --prefix frontend run build
 | --- | --- |
 | 模型与检索 | `DEEPSEEK_API_KEY` 为必填。可通过 `DEEPSEEK_BASE_URL` 和 `DEEPSEEK_MODEL` 指定模型，并通过 `TAVILY_API_KEY` 增加检索来源。 |
 | 个人知识库 | 设置 `QDRANT_URL`、`QDRANT_API_KEY`、`EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY` 和 `EMBEDDING_MODEL`。将 `EMBEDDING_DIMENSIONS` 设为嵌入模型的输出维度。 |
+| 长期记忆 | 复用上面的 Qdrant 和嵌入服务配置，使用独立的 `QDRANT_MEMORY_COLLECTION`（默认 `research_memories`）。已有记忆从 SQL 同步，无需手工导入。`MEMORY_SIMILARITY_THRESHOLD` 默认 0.35。服务未配置或暂时不可用时，按关键词相似度读取。 |
 | 阿里云 OSS | 填写 `OSS_*` 配置后，上传的文档和技能原件存入私有 Bucket。 |
 | draw.io 预览 | 安装 draw.io MCP 并设置 `DRAWIO_MCP_ENTRY`。如果服务找不到 Node.js，将 `DRAWIO_MCP_NODE` 设为可执行文件绝对路径。详见[部署指南](docs/deployment.md#自托管-drawio-mcp)。 |
 | Word 导出 | DOCX MCP 随 Python 依赖安装，在本机按需启动。 |
 | 临时工作区 | `SCRATCH_RETENTION_DAYS` 默认 7 天。服务启动后定时清理闲置会话的临时文件，图形、Word 等正式产物保存在数据库中。 |
-| 检索预算 | `AGENT_SEARCH_CALL_LIMIT` 限制基础查询次数。明确单项任务最多 3 次、普通主题最多 6 次，大范围调研可用完整基础额度。额外查询由 `AGENT_SEARCH_RESERVE` 限制，需要说明证据缺口。原文访问有独立额度。 |
+| 检索预算 | `AGENT_SEARCH_CALL_LIMIT` 限制单次 Agent 调用的基础查询次数。主管跨计划步骤累计用量，每次委派有自己的搜索额度。单项任务最多 3 次、普通主题最多 6 次，大范围调研可用完整基础额度。额外查询由 `AGENT_SEARCH_RESERVE` 限制，需要说明证据缺口。 |
 
 ## 开发与部署
 

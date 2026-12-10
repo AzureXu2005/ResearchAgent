@@ -1,12 +1,4 @@
-"""Supervisor-driven agent runtime over the OpenAI Agents SDK, backed by DeepSeek.
-
-There is no hardcoded stage pipeline. One supervisor agent decides its own steps
-from task-type guidance in its instructions, collects evidence directly with the
-scoped tools, and may delegate bounded sub-tasks (investigate / review /
-deep_analysis / synthesize) through the delegate_task tool. The supervisor sees its
-remaining turn and search budget on every model call and must self-review numbers
-and claims against the evidence before delivering the final answer.
-"""
+"""Plan-and-Execute runtime with tool-driven steps over the OpenAI Agents SDK."""
 
 import asyncio
 import contextlib
@@ -35,7 +27,8 @@ from openai import AsyncOpenAI
 
 from research_agent.agent import prompts
 from research_agent.agent.context_store import NOTE_TYPES, append_notes, load_relevant_notes
-from research_agent.agent.preparation import ensure_diagram, prepare_skills
+from research_agent.agent.document_reader import DocumentReader
+from research_agent.agent.preparation import clean_json, ensure_diagram, prepare_skills
 from research_agent.agent.tools import RunTools
 from research_agent.config import Settings
 from research_agent.word import DOCX_MEDIA_TYPE, export_word, word_requested
@@ -57,6 +50,7 @@ THINKING_ROLES = {
     prompts.REVIEWER,
     prompts.SUPERVISOR,
 }
+MAX_PLAN_STEPS = 6
 
 
 # 一轮请求的共享状态：身份、问题、资料、配置与回调由调用方注入，主管和子 Agent 共用。
@@ -195,20 +189,29 @@ async def _query_role(
         timeout=60,
         http_client=httpx.AsyncClient(trust_env=False, timeout=60),
     ) as client:
-        functions = tools.functions(allow_artifacts, max_turns=max_turns) if tools else []
+        functions = (
+            tools.functions(
+                allow_artifacts, max_turns=max_turns,
+                reader=tools.reader if role_prompt == prompts.EXECUTOR else None,
+            )
+            if tools else []
+        )
         # 子角色权限通过实际工具列表限制，不能只依赖提示词约束。
         if deny:
             functions = [f for f in functions if f.name not in deny]
-        if role_prompt != prompts.SUPERVISOR:
+        if role_prompt not in {prompts.SUPERVISOR, prompts.EXECUTOR}:
             functions = [f for f in functions if f.name not in {"finish_search", "write_file", "bash"}]
         if role_prompt == prompts.GENERAL:
             functions = [f for f in functions if f.name in {"search_web", "fetch_page"}]
         base_instructions = prompts.TRUST + "\n" + role_prompt
-        if role_prompt == prompts.SUPERVISOR:
-            # Self-introduction so the supervisor knows its own capabilities.
-            base_instructions = prompts.TRUST + "\n" + prompts.SYSTEM + "\n" + role_prompt
+        if role_prompt in {prompts.SUPERVISOR, prompts.EXECUTOR}:
+            base_instructions = prompts.TRUST + "\n" + prompts.SYSTEM + "\n" + prompts.SUPERVISOR
+            if role_prompt == prompts.EXECUTOR:
+                base_instructions += "\n" + prompts.EXECUTOR
         if finalizing:
             base_instructions += (
+                "\n当前步骤轮次已结束。根据已取得的结果写步骤报告和剩余缺口。"
+                if role_prompt == prompts.EXECUTOR else
                 "\n收尾阶段只根据已经取得的证据回答原问题。直接写给用户的结论与依据，"
                 "不要输出工具调用、参数或执行日志。"
             )
@@ -219,6 +222,7 @@ async def _query_role(
             text = base_instructions
             if tools and role_prompt in {
                 prompts.SUPERVISOR,
+                prompts.EXECUTOR,
                 prompts.GENERAL,
                 prompts.INVESTIGATOR,
                 prompts.DEEP_ANALYSIS,
@@ -243,7 +247,7 @@ async def _query_role(
                         f"连续无新增 {tools.searches_without_progress} 次。"
                         "按本轮问题逐项判断证据，覆盖后收尾；有实质缺口再换检索角度。"
                     ))
-                    + "剩余轮次不超过2时直接交付已有结果。"
+                    + "只剩最后一轮时直接交付已有结果。"
                 )
             return text
 
@@ -356,6 +360,8 @@ async def _finalize_role(request, role_prompt, content, tools, items, reason):
 def role_name(prompt: str) -> str:
     for key, label in [
         ("SUPERVISOR", "研究主管"),
+        ("PLANNER", "研究计划"),
+        ("EXECUTOR", "执行研究步骤"),
         ("INVESTIGATOR", "文献检索"),
         ("SYNTHESIZER", "整理资料"),
         ("REVIEWER", "独立复核"),
@@ -414,7 +420,7 @@ async def context_for(request: AgentRequest, queue: asyncio.Queue) -> str:
     user_data = {
         "conversation_summary": summary,
         "recent_history": history,
-        "long_term_preferences": request.memories,
+        "long_term_memories": request.memories,
         "selected_skills": [
             {"name": s["name"], "description": s.get("description", "")} for s in request.skills
         ],
@@ -439,12 +445,105 @@ async def context_for(request: AgentRequest, queue: asyncio.Queue) -> str:
     )
 
 
-# 一轮工作入口：先准备上下文并分流；日常问答走简短流程，研究任务交给主管自主决定步骤。
+async def revise_plan(
+    request: AgentRequest,
+    context: str,
+    pending: list[str],
+    reports: list[dict],
+    slots: int,
+    tools: RunTools,
+) -> list[str]:
+    state = {
+        "remaining_steps": pending,
+        "attempted_steps": reports,
+        "available_step_slots": slots,
+        "supervisor_searches_left": max(0, tools.search_limit - tools.search_calls),
+        "delegations_left": max(0, request.settings.agent_delegation_limit - tools.delegations),
+        "artifacts": [item["name"] for item in tools.artifacts],
+    }
+    if reports:
+        context += "\n已取得的来源节选：\n" + tools.ledger(200)[:6000]
+    try:
+        raw = await call_role(
+            request, prompts.PLANNER,
+            context + "\n计划及执行记录：\n" + json.dumps(state, ensure_ascii=False),
+            1,
+        )
+        steps = json.loads(clean_json(raw))["steps"]
+        if not isinstance(steps, list) or any(
+            not isinstance(step, str) or not 1 <= len(step.strip()) <= 600 for step in steps
+        ):
+            raise ValueError("Invalid plan")
+    except Exception as exc:
+        logger.warning("Research planning failed: %s", type(exc).__name__)
+        return pending[:slots]
+    seen = {report["step"].casefold() for report in reports}
+    result = []
+    for step in steps:
+        step = step.strip()
+        if step.casefold() not in seen:
+            result.append(step)
+            seen.add(step.casefold())
+    return result[:slots]
+
+
+async def execute_plan(request: AgentRequest, tools: RunTools, context: str) -> str:
+    # Preserve the supervisor's tool budgets and document reader across SDK sessions.
+    focused = request.search_scope == "focused" and not request.read_full_documents
+    tools.reader = DocumentReader(max_windows=6 if focused else None)
+    reports: list[dict] = []
+    remaining_turns = max(4, request.settings.agent_max_turns) - 1
+    pending = await revise_plan(
+        request, context, [], reports, min(MAX_PLAN_STEPS, remaining_turns // 2), tools
+    )
+    if not pending:
+        pending = ["核查用户的各项研究要求，收集并核对必要证据和产物。"]
+    while pending and remaining_turns >= 2 and not request.stop_research:
+        step, *pending = pending
+        tools.search_finished = False
+        tools.searches_without_progress = 0
+        await tools.queue.put({"type": "status", "stage": "executing", "message": step})
+        step_turns = min(8, max(2, remaining_turns // (1 + len(pending))))
+        remaining_turns -= step_turns
+        step_input = (
+            context + "\n已执行步骤：\n" + json.dumps(reports, ensure_ascii=False)
+            + "\n来源账本节选：\n" + tools.ledger(350)[:8000]
+            + "\n当前计划步骤：\n" + step
+        )
+        try:
+            output = await call_role(
+                request, prompts.EXECUTOR, step_input, step_turns, tools, allow_artifacts=True,
+            )
+            report = {"step": step, "result": output[:4000]}
+        except Exception as exc:
+            logger.warning("Research step failed: %s", type(exc).__name__)
+            report = {"step": step, "result": "执行失败，检查来源账本中的部分证据。"}
+        reports.append(report)
+        slots = min(MAX_PLAN_STEPS - len(reports), remaining_turns // 2)
+        if slots and not request.stop_research:
+            pending = await revise_plan(request, context, pending, reports, slots, tools)
+        else:
+            break
+    answer_data = {
+        "step_reports": reports,
+        "pending_steps": pending,
+        "artifacts": [{"id": item["id"], "name": item["name"]} for item in tools.artifacts],
+    }
+    return await call_role(
+        request, prompts.SUPERVISOR,
+        context + "\n来源账本节选：\n" + tools.ledger(450)[:10000]
+        + "\n最终交付，依据以下执行记录直接回答用户。待办是尚未核实的事项，"
+        + "附件仅以实际产物列表为准。\n"
+        + json.dumps(answer_data, ensure_ascii=False),
+        1,
+    )
+
+
+# 日常问答使用短流程，研究任务依计划逐步执行。
 async def _workflow(request: AgentRequest, queue: asyncio.Queue):
     if not request.settings.deepseek_api_key:
         raise AgentFailure("尚未配置 DEEPSEEK_API_KEY。请在项目 .env 中配置后重启后端。")
     request.event_queue = queue
-    # 每轮新建工具实例，来源账本、缓存、预算和产物只在本轮主管/子角色之间共享。
     tools = RunTools(request, queue)
     context = await context_for(request, queue)
     context, needs_diagram = await prepare_skills(request, tools, context, call_role)
@@ -472,17 +571,10 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
         {
             "type": "status",
             "stage": "supervising",
-            "message": "研究主管正在自主规划、收集证据并复核中",
+            "message": "研究主管正在制定计划并逐步核查证据",
         }
     )
-    answer = await call_role(
-        request,
-        prompts.SUPERVISOR,
-        context,
-        max(4, request.settings.agent_max_turns),
-        tools,
-        allow_artifacts=True,
-    )
+    answer = await execute_plan(request, tools, context)
     request.checkpoint = answer
     # 主管未成功交付所需图形时再尝试补齐；图形校验失败不阻断文字回答。
     if needs_diagram:
@@ -600,40 +692,19 @@ async def run_agent(request: AgentRequest) -> AsyncIterator[dict]:
 
 # 回复后的长期记忆提取：只从本轮用户输入抽取稳定信息，通过回调保存。
 # 与会话事实笔记分开；失败不应影响已交付的回答。
-async def remember_after_reply(request):
-    queue = asyncio.Queue()
+async def remember_after_reply(request) -> int:
     request.event_queue = None
     if request.remember:
         try:
             async with asyncio.timeout(25):
                 raw = await call_role(request, prompts.MEMORY, request.prompt, 2)
-                raw = (
-                    raw.strip()
-                    .removeprefix("```json")
-                    .removeprefix("```")
-                    .removesuffix("```")
-                    .strip()
-                )
-                items = json.loads(raw).get("items", [])
+                items = json.loads(clean_json(raw)).get("items", [])
                 if not isinstance(items, list) or any(not isinstance(i, dict) for i in items):
                     raise ValueError("Invalid memory result")
-                count = await request.remember(items)
-                if count:
-                    await queue.put(
-                        {
-                            "type": "status",
-                            "stage": "memory",
-                            "message": f"已保存 {count} 条长期记忆，可在长期记忆页面编辑或删除",
-                        }
-                    )
-        except Exception:
-            await queue.put(
-                {
-                    "type": "status",
-                    "stage": "memory",
-                    "message": "本轮长期记忆未更新，研究回复已保留",
-                }
-            )
+                return await request.remember(items) if items else 0
+        except Exception as exc:
+            logger.info("Memory extraction skipped: %s", type(exc).__name__)
+    return 0
 
 
 # 回复后的会话笔记提取：从本轮问答保存结论/约束/来源，供未来问题按相关性加载。

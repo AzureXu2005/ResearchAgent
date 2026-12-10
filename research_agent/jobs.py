@@ -10,10 +10,17 @@ import logging
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
+from uuid import uuid4
 
 from sqlalchemy import select
 
 from research_agent.documents import Page, chunk_pages, extract_document
+from research_agent.memory_index import (
+    MemoryIndex,
+    keyword_memories,
+    memory_context,
+    memory_snapshot,
+)
 from research_agent.models import (
     Artifact,
     Clarification,
@@ -41,6 +48,8 @@ class JobManager:
         self.ingest_semaphore = asyncio.Semaphore(2)
         self.answers: dict[str, asyncio.Future] = {}
         self.memory_locks: dict[str, asyncio.Lock] = {}
+        self.memory_index = MemoryIndex(settings)
+        self.memory_index_locks: dict[str, asyncio.Lock] = {}
 
     def recover(self):
         with self.sessions() as db:
@@ -121,15 +130,47 @@ class JobManager:
     async def update_memory(self, request):
         from research_agent.agent.runtime import remember_after_reply
 
+        saved = removed = 0
         try:
             from research_agent.memory import consolidate_memories
 
             lock = self.memory_locks.setdefault(request.user_id, asyncio.Lock())
             async with lock, asyncio.timeout(90):
-                await remember_after_reply(request)
-                await consolidate_memories(self.sessions, request)
+                saved = await remember_after_reply(request)
+                removed = await consolidate_memories(self.sessions, request)
         except Exception:
             logger.warning("Background memory update failed")
+        if saved or removed:
+            self.queue_memory_sync(request.user_id)
+
+    def queue_memory_sync(self, user_id: str):
+        if self.memory_index.configured:
+            self.start(f"memory-index:{uuid4()}", self.sync_memory_index(user_id))
+
+    async def sync_memory_index(self, user_id: str):
+        lock = self.memory_index_locks.setdefault(user_id, asyncio.Lock())
+        try:
+            async with asyncio.timeout(30), lock:
+                await self.memory_index.sync_and_search(
+                    user_id, memory_snapshot(self.sessions, user_id),
+                )
+        except Exception as exc:
+            logger.warning("Memory index synchronization deferred: %s", type(exc).__name__)
+
+    async def load_memories(self, user_id: str, query: str) -> list[dict]:
+        if self.memory_index.configured:
+            lock = self.memory_index_locks.setdefault(user_id, asyncio.Lock())
+            try:
+                async with asyncio.timeout(8), lock:
+                    ranked = await self.memory_index.sync_and_search(
+                        user_id, memory_snapshot(self.sessions, user_id), query,
+                    )
+                    # CRUD may commit while the remote query is in flight.
+                    current = {row["id"]: row for row in memory_snapshot(self.sessions, user_id)}
+                    return memory_context([row for row in ranked if current.get(row["id"]) == row])
+            except Exception as exc:
+                logger.info("Memory vector lookup skipped: %s", type(exc).__name__)
+        return memory_context(keyword_memories(memory_snapshot(self.sessions, user_id), query))
 
     async def update_context(self, request, final_text):
         from research_agent.agent.runtime import remember_context_after_reply
@@ -143,6 +184,7 @@ class JobManager:
     async def execute(self, run_id: str, request):
         text_parts: list[str] = []
         failed = False
+        completed = False
         failure_message = None
         try:
             async with self.semaphore:
@@ -151,6 +193,7 @@ class JobManager:
 
                 runner = self.runner or run_agent
                 async with self.active_timeout(request):
+                    request.memories = await self.load_memories(request.user_id, request.prompt)
                     async for event in runner(request):
                         kind = event.get("type")
                         if kind == "done":
@@ -178,6 +221,7 @@ class JobManager:
                     "failed" if failed else "completed",
                     failure_message if failed else None,
                 )
+                completed = not failed
         except asyncio.CancelledError:
             self.set_run(run_id, "cancelled", "任务已取消")
             self.emit(run_id, {"type": "status", "stage": "cancelled", "message": "任务已取消"})
@@ -222,7 +266,7 @@ class JobManager:
                 db.add(RunEvent(run_id=run_id, data={"type": "done", "status": run.status}))
                 db.commit()
 
-        if not failed and text_parts:
+        if completed and text_parts:
             final_text = "".join(text_parts)
             if request.remember:
                 self.start(f"memory:{run_id}", self.update_memory(request))

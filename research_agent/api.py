@@ -219,21 +219,6 @@ async def create_run(
             .order_by(Message.created_at, Message.id)
         )
     ][conversation.summarized_messages :]
-    memories = [
-        public(row, "kind content")
-        for row in db.scalars(
-            select(Memory)
-            .where(Memory.user_id == user.id)
-            .order_by(Memory.created_at.desc())
-            .limit(30)
-        )
-    ]
-    memory_budget = 6000
-    selected_memories = []
-    for memory in memories:
-        if len(memory["content"]) <= memory_budget:
-            selected_memories.append(memory)
-            memory_budget -= len(memory["content"])
     if conversation.title == "新研究":
         conversation.title = body.message.strip()[:80]
     run = Run(user_id=user.id, conversation_id=conversation_id)
@@ -273,7 +258,7 @@ async def create_run(
         prompt=body.message.strip(),
         history=history,
         summary=conversation.summary,
-        memories=selected_memories,
+        memories=[],
         skills=skills,
         documents=documents,
         workspace=workspace,
@@ -687,8 +672,9 @@ def memories(user: User = Depends(current_user), db: Session = Depends(database)
 
 
 @router.post("/memories", status_code=201)
-def create_memory(
-    body: MemoryInput, user: User = Depends(current_user), db: Session = Depends(database)
+async def create_memory(
+    body: MemoryInput, request: Request,
+    user: User = Depends(current_user), db: Session = Depends(database),
 ):
     if not body.content.strip():
         raise HTTPException(422, "记忆内容不能为空")
@@ -698,24 +684,28 @@ def create_memory(
     row = Memory(user_id=user.id, kind=body.kind, content=body.content.strip())
     db.add(row)
     db.commit()
+    request.app.state.jobs.queue_memory_sync(user.id)
     return public(row, "id kind content")
 
 
 @router.delete("/memories/{memory_id}")
-def delete_memory(
-    memory_id: str, user: User = Depends(current_user), db: Session = Depends(database)
+async def delete_memory(
+    memory_id: str, request: Request,
+    user: User = Depends(current_user), db: Session = Depends(database),
 ):
     row = owned(db, Memory, memory_id, user.id)
     db.execute(delete(MemoryProvenance).where(MemoryProvenance.memory_id == memory_id))
     db.delete(row)
     db.commit()
+    request.app.state.jobs.queue_memory_sync(user.id)
     return {"ok": True}
 
 
 @router.patch("/memories/{memory_id}")
-def edit_memory(
+async def edit_memory(
     memory_id: str,
     body: MemoryInput,
+    request: Request,
     user: User = Depends(current_user),
     db: Session = Depends(database),
 ):
@@ -725,6 +715,7 @@ def edit_memory(
     row.kind, row.content = body.kind, body.content.strip()
     db.execute(delete(MemoryProvenance).where(MemoryProvenance.memory_id == memory_id))
     db.commit()
+    request.app.state.jobs.queue_memory_sync(user.id)
     return {**public(row, "id kind content"), "source": "manual"}
 
 

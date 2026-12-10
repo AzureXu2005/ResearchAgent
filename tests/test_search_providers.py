@@ -3,6 +3,7 @@ import json
 import httpx
 import pytest
 
+from research_agent.api_usage import collect_api_usage
 from research_agent.config import Settings
 from research_agent.providers.search import ProviderError, SearchProvider, public_url
 
@@ -32,8 +33,10 @@ async def test_deepseek_documented_wire_format():
     provider = SearchProvider(
         Settings(_env_file=None, deepseek_api_key="test-secret"), httpx.MockTransport(handler)
     )
-    result = await provider.search("ECG self-supervised learning")
+    with collect_api_usage() as search_usage:
+        result = await provider.search("ECG self-supervised learning")
     assert result[0]["text"] == "Evidence"
+    assert search_usage["deepseek.search"]["billable_requests"] == 1
     assert requests[0].url.path == "/v1/tools/search"
     assert requests[0].headers["Authorization"] == "Bearer test-secret"
     assert json.loads(requests[0].content) == {
@@ -41,8 +44,10 @@ async def test_deepseek_documented_wire_format():
         "count": 8,
         "need_content": True,
     }
-    fetched = await provider.fetch("https://arxiv.org/html/1234")
+    with collect_api_usage() as fetch_usage:
+        fetched = await provider.fetch("https://arxiv.org/html/1234")
     assert fetched["text"] == "# Full text"
+    assert fetch_usage["deepseek.fetch"]["billable_requests"] == 1
     assert requests[1].url.path == "/v1/tools/fetch"
     assert json.loads(requests[1].content) == {"url": "https://arxiv.org/html/1234"}
 
@@ -62,10 +67,29 @@ async def test_retry_is_bounded_and_secrets_not_disclosed(monkeypatch):
     provider = SearchProvider(
         Settings(_env_file=None, deepseek_api_key="test-secret"), httpx.MockTransport(handler)
     )
-    with pytest.raises(ProviderError) as error:
+    with collect_api_usage() as usage, pytest.raises(ProviderError) as error:
         await provider.search("valid")
     assert count == 2
+    assert usage["deepseek.search"] == {"attempts": 2, "responses": 2}
     assert "test-secret" not in str(error.value)
+
+
+async def test_tavily_uses_basic_by_default_and_tracks_advanced_separately():
+    depths = []
+
+    def handler(request):
+        depths.append(json.loads(request.content)["search_depth"])
+        return httpx.Response(200, json={"results": []})
+
+    provider = SearchProvider(
+        Settings(_env_file=None, tavily_api_key="test"), httpx.MockTransport(handler),
+    )
+    with collect_api_usage() as usage:
+        await provider.tavily("first")
+        await provider.tavily("second", depth="advanced")
+    assert depths == ["basic", "advanced"]
+    assert usage["tavily.search.basic"]["successes"] == 1
+    assert usage["tavily.search.advanced"]["successes"] == 1
 
 
 @pytest.mark.parametrize(

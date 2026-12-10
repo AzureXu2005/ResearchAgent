@@ -3,6 +3,8 @@
 import asyncio
 import json
 import logging
+import re
+from itertools import zip_longest
 from pathlib import PurePath
 from time import monotonic
 from urllib.parse import urldefrag
@@ -12,6 +14,7 @@ from xml.etree import ElementTree as ET
 from agents import FunctionTool
 from jsonschema import ValidationError, validate
 
+from research_agent.agent.context_store import _terms
 from research_agent.agent.document_reader import DocumentReader
 from research_agent.agent.search_progress import source_keys
 from research_agent.diagrams import DIAGRAM_SCHEMA, layout_diagram, render_drawio, render_svg
@@ -24,6 +27,9 @@ logger = logging.getLogger(__name__)
 
 
 SEARCH_TOOLS = {"search_web", "search_arxiv", "search_tavily"}
+SEARCH_PREVIEW_CHARS = 1000
+SEARCH_BATCH_RESULT_LIMIT = 8
+SOURCE_WINDOW_CHARS = 6000
 TEXT_ATTACHMENT_SUFFIXES = (".py", ".md", ".txt", ".json", ".csv", ".tex", ".html")
 MAX_TEXT_ATTACHMENT_CHARS = 100_000
 
@@ -54,6 +60,7 @@ class RunTools:
             self.cache = self._run.cache
         self.calls = 0
         self.search_calls = 0
+        self.search_ceiling: int | None = None
         self._reserve_gaps: set[str] = set()
         self._last_search_found_new = False
         self._seen_works: set[str] = set()
@@ -79,18 +86,37 @@ class RunTools:
         return result
 
     # 将账本压缩成带短摘录的 JSON，供主管或子 Agent 使用，避免反复携带全文。
-    def ledger(self, excerpt_chars: int = 600) -> str:
-        return json.dumps(
-            [{**v, "text": str(v.get("text", ""))[:excerpt_chars]} for v in self.sources.values()],
-            ensure_ascii=False,
-        )
+    def ledger(self, excerpt_chars: int = 600, *, max_chars: int = 12000, query: str = "") -> str:
+        terms = _terms(query)
+        cited = set(re.findall(r"(?<![A-Za-z0-9])S[0-9]+", query))
+
+        def priority(source):
+            relevance = source.get("assessment", {}).get("relevance")
+            words = _terms(str(source.get("title", "")) + " " + str(source.get("text", ""))[:1000])
+            return (
+                source.get("source_id") in cited, relevance != "excluded",
+                sum(weight for term, weight in terms.items() if term in words),
+                relevance == "direct",
+            )
+
+        entries = []
+        size = 2
+        for source in sorted(self.sources.values(), key=priority, reverse=True):
+            entry = json.dumps(
+                {**source, "text": str(source.get("text", ""))[:excerpt_chars]}, ensure_ascii=False,
+            )
+            if size + len(entry) + 1 <= max_chars:
+                entries.append(entry)
+                size += len(entry) + 1
+        return "[" + ",".join(entries) + "]"
 
     @property
     def search_limit(self) -> int:
         caps = {"focused": 3, "standard": 6}
         scope = "focused" if self.request.general_task else self.request.search_scope
         limit = self.request.settings.agent_search_call_limit
-        return min(limit, caps.get(scope, limit))
+        limit = min(limit, caps.get(scope, limit))
+        return limit if self.search_ceiling is None else min(limit, self.search_ceiling)
 
     @property
     def fetch_limit(self) -> int:
@@ -99,7 +125,10 @@ class RunTools:
 
     @property
     def search_reserve_left(self) -> int:
-        if self.request.general_task or self.request.stop_research or self.search_finished:
+        if (
+            self.request.general_task or self.request.stop_research or self.search_finished
+            or self.search_ceiling is not None
+        ):
             return 0
         reserve = self.request.settings.agent_search_reserve
         if self.request.search_scope == "focused":
@@ -147,6 +176,77 @@ class RunTools:
         self.new_works += added
         self.searches_without_progress = 0 if added else self.searches_without_progress + 1
         self._last_search_found_new = bool(added)
+
+    def budget(self, turns_left: int) -> dict:
+        closed = self.search_closed
+        return {
+            "model_turns_left": max(0, turns_left),
+            "searches_left": 0 if closed else max(0, self.search_limit - self.search_calls),
+            "reserve_searches_left": 0 if closed else self.search_reserve_left,
+            "fetches_left": 0 if self.request.stop_research else max(0, self.fetch_limit - self.fetch_calls),
+            "tool_calls_left": max(0, self.request.settings.agent_tool_call_limit - self.calls),
+            "new_works": self.new_works,
+            "search_status": closed,
+        }
+
+    async def _search_once(self, name: str, values: dict) -> dict | list:
+        cache_args = {
+            "query": " ".join(values["query"].split()),
+            "count": values.get("count", 5),
+        }
+        if name == "search_tavily":
+            cache_args["depth"] = values.get("depth", "basic")
+        key = (name, json.dumps(cache_args, sort_keys=True, ensure_ascii=False))
+        if key not in self.cache:
+            self._consume_search_budget(values)
+            payload = await self.dispatch(name, values)
+            self._record_search(payload)
+            self.cache[key] = self._search_previews(payload)
+        return self.cache[key]
+
+    async def _search_web_batch(self, values: dict) -> dict:
+        queries = values["queries"]
+        if (
+            "query" in values or not isinstance(queries, list) or not 1 <= len(queries) <= 3
+            or any(not isinstance(query, str) or not 1 <= len(query.strip()) <= 128 for query in queries)
+        ):
+            raise ValueError("queries 必须包含 1–3 条查询，每条 1–128 字符。")
+        results, errors = [], []
+        for query in dict.fromkeys(" ".join(query.split()) for query in queries):
+            try:
+                payload = await self._search_once("search_web", {
+                    "query": query, "count": values.get("count", 3),
+                    "evidence_gap": values.get("evidence_gap", ""),
+                })
+            except (ValueError, ProviderError) as exc:
+                errors.append({"query": query, "reason": str(exc)})
+                continue
+            rows = payload if isinstance(payload, list) else payload["results"]
+            batch = {"query": query, "results": rows}
+            if isinstance(payload, dict) and payload.get("notice"):
+                batch["notice"] = payload["notice"]
+            results.append(batch)
+        if not results:
+            raise ValueError(errors[0]["reason"])
+        ranked = zip_longest(*(batch["results"] for batch in results))
+        for batch in results:
+            batch["results"] = []
+        seen = set()
+        remaining = SEARCH_BATCH_RESULT_LIMIT
+        for rank in ranked:
+            for batch, row in zip(results, rank, strict=True):
+                if row is None:
+                    continue
+                identity = row.get("source_id") or row.get("url")
+                if identity in seen:
+                    continue
+                batch["results"].append(row)
+                if identity:
+                    seen.add(identity)
+                remaining -= 1
+                if remaining == 0:
+                    return {"queries": results, "errors": errors}
+        return {"queries": results, "errors": errors}
 
     # 统一调用边界：轨迹、预算、缓存、错误转换都在这里处理，具体业务交给 dispatch。
     async def invoke(
@@ -197,34 +297,24 @@ class RunTools:
                 raise ValueError("当前 Agent 工具调用已达上限，请使用已有证据完成并注明缺口。")
             if argument_error:
                 raise ValueError(argument_error)
-            search = name in SEARCH_TOOLS
-            network = search or name == "fetch_page"
-            cache_args = values
-            if search:
-                cache_args = {
-                    "query": " ".join(values["query"].split()),
-                    "count": values.get("count", 5),
-                }
+            if name == "search_web" and "queries" in values:
+                payload = await self._search_web_batch(values)
+            elif name in SEARCH_TOOLS:
+                payload = await self._search_once(name, values)
             elif name == "fetch_page":
                 cache_args = {"url": values["url"], "offset": values.get("offset", 0)}
-            key = (name, json.dumps(cache_args, sort_keys=True, ensure_ascii=False))
-            if key in self.cache:
+                key = (name, json.dumps(cache_args, sort_keys=True, ensure_ascii=False))
+                if key not in self.cache:
+                    self.cache[key] = await self.dispatch(name, values, reader=reader)
                 payload = self.cache[key]
             else:
-                if search:
-                    self._consume_search_budget(values)
                 payload = await self.dispatch(name, values, reader=reader)
-                if search:
-                    self._record_search(payload)
-                if network:
-                    self.cache[key] = payload
-                # 每次取得来源后更新纯文本检查点，后续模型失败也能向用户交付已有资料。
-                if self.sources and (
-                    network or name in {"search_knowledge", "read_document", "assess_source"}
-                ):
-                    from research_agent.agent.runtime import evidence_fallback
+            if self.sources and (
+                name in SEARCH_TOOLS or name in {"fetch_page", "search_knowledge", "read_document", "assess_source"}
+            ):
+                from research_agent.agent.runtime import evidence_fallback
 
-                    self.request.checkpoint = evidence_fallback(self.request, self)
+                self.request.checkpoint = evidence_fallback(self.request, self)
         # 用户取消需向上传播，不能作为普通工具错误吞掉，否则后台任务会继续运行。
         except asyncio.CancelledError:
             await self.queue.put(
@@ -331,8 +421,24 @@ class RunTools:
             return self._notice_if_documents_unread(results)
         if name == "search_tavily":
             return self._notice_if_documents_unread(
-                self.remember(await self.provider.tavily(args["query"], args.get("count", 5)))
+                self.remember(await self.provider.tavily(
+                    args["query"], args.get("count", 5), depth=args.get("depth", "basic"),
+                ))
             )
+        if name == "read_source":
+            source = next(
+                (item for item in self.sources.values() if item.get("source_id") == args["source_id"]),
+                None,
+            )
+            if source is None:
+                raise ValueError("只能读取本轮已取得的来源。")
+            offset = max(0, args.get("offset", 0))
+            text = str(source.get("text", ""))
+            end = min(len(text), offset + SOURCE_WINDOW_CHARS)
+            return {
+                **source, "text": text[offset:end], "offset": offset,
+                "next_offset": end if end < len(text) else None,
+            }
         # offset 是字符偏移量：每次只返回一个窗口，并告知是否还有后续正文。
         if name == "fetch_page":
             url = urldefrag(args["url"])[0]
@@ -458,6 +564,16 @@ class RunTools:
             }
         return payload
 
+    @staticmethod
+    def _search_previews(payload):
+        rows = payload if isinstance(payload, list) else payload.get("results", [])
+        previews = [
+            {**row, "text": row["text"][:SEARCH_PREVIEW_CHARS], "next_offset": SEARCH_PREVIEW_CHARS}
+            if len(row.get("text", "")) > SEARCH_PREVIEW_CHARS else row
+            for row in rows
+        ]
+        return previews if isinstance(payload, list) else {**payload, "results": previews}
+
     # 委派的是有预算和权限限制的独立角色调用，结果回到主管，不直接作为最终回答发布。
     async def run_delegation(self, args: dict) -> dict:
         from research_agent.agent import prompts
@@ -509,7 +625,7 @@ class RunTools:
             "被委派的子任务：\n"
             + task
             + "\n\n当前已取得的证据（来源账本节选，供参考；可在需要时重新调用工具核实）：\n"
-            + self.ledger(800)
+            + self.ledger(450, max_chars=8000, query=task)
         )
         tools = RunTools(self.request, self.queue, parent=self)
         try:
@@ -613,11 +729,28 @@ class RunTools:
                     ],
                 },
             ),
-            ("search_web", "DeepSeek 多角度网络检索，单个搜索式最多128字符。", {"query": str}),
+            (
+                "search_web",
+                "搜索公开网页。用 query 提交一条，或用 queries 提交最多三条互补查询，每条独立计额。"
+                "先看候选摘要，必要时用 read_source 阅读缓存正文。",
+                {"query": str},
+            ),
             (
                 "search_arxiv",
                 "arXiv 元数据与摘要搜索；必须用英文关键词与字段语法（all:、ti:、au: 加 AND/OR），中文自然语言通常查不到。",
                 {"query": str},
+            ),
+            (
+                "read_source",
+                "按来源编号读取本轮搜索已取得的正文片段；可用 next_offset 续读，无需重新联网。",
+                {
+                    "type": "object",
+                    "properties": {
+                        "source_id": {"type": "string"},
+                        "offset": {"type": "integer", "minimum": 0},
+                    },
+                    "required": ["source_id"],
+                },
             ),
             (
                 "fetch_page",
@@ -677,7 +810,18 @@ class RunTools:
             ),
         ]
         if self.request.settings.tavily_api_key:
-            definitions.append(("search_tavily", "使用 Tavily 交叉检索公开资料。", {"query": str}))
+            definitions.append((
+                "search_tavily",
+                "交叉检索公开资料。默认 basic，仅在结果不足以填补关键缺口时用 advanced。",
+                {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "depth": {"type": "string", "enum": ["basic", "advanced"]},
+                    },
+                    "required": ["query"],
+                },
+            ))
         if not self.request.general_task:
             file_name = {"type": "string", "description": "会话临时文本文件名，如 papers.tsv。"}
             definitions.extend([
@@ -751,7 +895,7 @@ class RunTools:
                 ]
             )
         for index, (name, description, schema) in enumerate(definitions):
-            if name in {"search_web", "search_arxiv", "search_tavily"}:
+            if name in SEARCH_TOOLS:
                 schema = {
                     "type": "object",
                     "properties": {
@@ -776,6 +920,19 @@ class RunTools:
                     },
                     "required": ["query"],
                 }
+                if name == "search_web":
+                    schema.pop("required")
+                    schema["oneOf"] = [{"required": ["query"]}, {"required": ["queries"]}]
+                    schema["properties"]["queries"] = {
+                        "type": "array", "minItems": 1, "maxItems": 3,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 128},
+                        "description": "一组互补搜索式，批量时每条默认返回3个候选。",
+                    }
+                if name == "search_tavily":
+                    schema["properties"]["depth"] = {
+                        "type": "string", "enum": ["basic", "advanced"],
+                        "description": "默认 basic；关键缺口仍未覆盖时可用 advanced。",
+                    }
             definitions[index] = (name, description, self.json_schema(schema))
         return definitions
 
@@ -868,6 +1025,8 @@ class RunTools:
             # 参数解析与校验统一进入工具轨迹，失败结果可由模型在下一轮修正。
             async def handler(context, arguments: str, tool_name=name, spec=schema):
                 result = await self.invoke(tool_name, arguments, schema=spec, reader=reader)
+                if max_turns is not None and context is not None:
+                    result["budget"] = self.budget(max_turns - context.usage.requests)
                 return json.dumps(result, ensure_ascii=False)
 
             registered.append(

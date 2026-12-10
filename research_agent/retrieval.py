@@ -13,6 +13,7 @@ import httpx
 from qdrant_client import AsyncQdrantClient, models
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
+from research_agent.api_usage import record_attempt, record_response
 from research_agent.config import Settings
 from research_agent.documents import Chunk
 
@@ -154,11 +155,14 @@ class QdrantStore:
                 batch = texts[offset : offset + self.settings.embedding_batch_size]
 
                 async def request() -> httpx.Response:
+                    service = f"embedding:{self.settings.embedding_model}"
+                    record_attempt(service)
                     response = await client.post(
                         self.settings.embedding_base_url.rstrip("/") + "/embeddings",
                         headers={"Authorization": f"Bearer {self.settings.embedding_api_key}"},
                         json={"model": self.settings.embedding_model, "input": batch},
                     )
+                    record_response(service, response, tokens=True)
                     response.raise_for_status()
                     return response
 

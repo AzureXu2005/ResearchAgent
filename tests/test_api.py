@@ -11,6 +11,7 @@ from docx import Document as WordDocument
 from fastapi.testclient import TestClient
 
 from research_agent.agent.tools import RunTools
+from research_agent.api_usage import record_attempt
 from research_agent.config import Settings
 from research_agent.main import create_app
 from research_agent.models import Document, Run
@@ -94,6 +95,25 @@ def test_drawio_preview_is_delivered_in_artifact_event(client, app):
     events = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith("data: ")]
     artifact = next(event for event in events if event["type"] == "artifact")
     assert artifact["preview_url"] == preview
+
+
+def test_run_trace_persists_provider_attempts(client, app):
+    async def runner(request):
+        record_attempt("deepseek.search")
+        record_attempt("deepseek.search")
+        yield {"type": "delta", "text": "已完成。"}
+
+    app.state.jobs.runner = runner
+    register(client)
+    conversation_id = create_conversation(client)
+    run_id = client.post(f"/api/conversations/{conversation_id}/runs", json={
+        "message": "检索论文",
+    }).json()["id"]
+    client.get(f"/api/runs/{run_id}/events")
+    events = client.get(f"/api/runs/{run_id}/trace").json()
+    usage = next(event for event in events if event["type"] == "api_usage")
+    assert usage["phase"] == "foreground"
+    assert usage["usage"] == {"deepseek.search": {"attempts": 2}}
 
 
 def test_html_artifact_is_downloaded_with_original_utf8_content(client, app):

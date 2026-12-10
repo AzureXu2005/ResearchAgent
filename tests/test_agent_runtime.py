@@ -90,6 +90,34 @@ async def test_missing_key_is_explicit_error(request_data):
     assert not any(event["type"] == "done" for event in events)
 
 
+async def test_step_handoff_replans_without_extra_model_request(request_data, monkeypatch):
+    from research_agent.agent import prompts
+
+    roles = []
+
+    async def fake_role(request, role, content, *args, **kwargs):
+        roles.append(role)
+        if role == prompts.SKILL_ROUTER:
+            return '{"mode":"research","skills":[]}'
+        if role == prompts.PLANNER:
+            return '{"steps":["核对 A", "尝试旧版"]}'
+        if role == prompts.EXECUTOR and content.endswith("核对 A"):
+            return '{"result":"确认新版 B","remaining_steps":["核对新版 B"]}'
+        if role == prompts.EXECUTOR:
+            assert content.endswith("核对新版 B")
+            return '{"result":"验证了 B","remaining_steps":[]}'
+        assert role == prompts.SUPERVISOR and "验证了 B" in content
+        return "最终回答"
+
+    monkeypatch.setattr("research_agent.agent.runtime.call_role", fake_role)
+    events = [event async for event in run_agent(request_data)]
+    assert roles == [
+        prompts.SKILL_ROUTER, prompts.PLANNER, prompts.EXECUTOR, prompts.EXECUTOR, prompts.SUPERVISOR,
+    ]
+    assert any(event.get("stage") == "replanning" for event in events)
+    assert [event["text"] for event in events if event["type"] == "delta"] == ["最终回答"]
+
+
 async def test_word_mcp_failure_keeps_research_reply(request_data, monkeypatch):
     from research_agent.agent import prompts, runtime
 
@@ -266,6 +294,8 @@ async def test_real_openai_runner_uses_deepseek_chat_and_executes_function(
     import httpx
     from openai import AsyncOpenAI
 
+    from research_agent.api_usage import collect_api_usage
+
     requests = []
 
     def handler(request):
@@ -296,6 +326,9 @@ async def test_real_openai_runner_uses_deepseek_chat_and_executes_function(
                 assert "List" in json.dumps(body["messages"])
             else:
                 assert any(m["role"] == "tool" for m in body["messages"])
+                assert body["messages"][:2] == requests[0]["messages"][:2]
+                tool_message = next(m for m in body["messages"] if m["role"] == "tool")
+                assert json.loads(tool_message["content"])["budget"]["model_turns_left"] == 2
             message, finish = {"role": "assistant", "content": "已读取附件目录。"}, "stop"
         return httpx.Response(
             200,
@@ -305,18 +338,30 @@ async def test_real_openai_runner_uses_deepseek_chat_and_executes_function(
                 "created": 1,
                 "model": "deepseek-flash",
                 "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                "usage": {
+                    "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
+                    "prompt_cache_hit_tokens": 4, "prompt_cache_miss_tokens": 6,
+                },
             },
         )
 
     def client_factory(**kwargs):
-        kwargs["http_client"] = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        kwargs["http_client"] = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), event_hooks=kwargs["http_client"].event_hooks,
+        )
         return AsyncOpenAI(**kwargs)
 
     monkeypatch.setattr("research_agent.agent.runtime.AsyncOpenAI", client_factory)
     queue = asyncio.Queue()
     tools = RunTools(request_data, queue)
-    output = await _query_role(request_data, "Read documents", "List", max_turns, tools)
+    with collect_api_usage() as counts:
+        output = await _query_role(request_data, "Read documents", "List", max_turns, tools)
+    assert counts["deepseek.chat:deepseek-flash:研究助手"] == {
+        "attempts": 2, "responses": 2, "successes": 2,
+        "responses_with_usage": 2, "responses_with_cache_usage": 2,
+        "input_tokens": 20, "output_tokens": 10, "cached_input_tokens": 8,
+        "uncached_input_tokens": 12,
+    }
     assert output == "已读取附件目录。"
     assert len(requests) == 2
     assert requests[0]["thinking"] == {"type": "disabled"}
@@ -341,6 +386,8 @@ async def test_supervisor_receives_full_tool_set_and_live_budget(request_data, m
     async def run(agent, **kwargs):
         captured["tools"] = {tool.name for tool in agent.tools}
         captured["instructions"] = agent.instructions
+        captured["input"] = kwargs["input"]
+        captured["search"] = next(tool for tool in agent.tools if tool.name == "search_web")
         return SimpleNamespace(final_output="answer")
 
     monkeypatch.setattr("research_agent.agent.runtime.Runner.run", run)
@@ -349,10 +396,132 @@ async def test_supervisor_receives_full_tool_set_and_live_budget(request_data, m
     assert {"read_document", "search_web", "delegate_task", "create_diagram"} <= captured["tools"]
     context = SimpleNamespace(usage=SimpleNamespace(requests=3))
     tools.search_calls = 5
-    instruction_text = captured["instructions"](context, None)
-    assert "[本轮预算]" in instruction_text
-    assert "剩余模型轮次：1" in instruction_text
-    assert "剩余搜索次数：1" in instruction_text
+    assert "[初始预算]" in captured["input"]
+    assert "model_turns_left" not in captured["instructions"]
+    result = json.loads(await captured["search"].on_invoke_tool(context, '{}'))
+    assert result["budget"]["model_turns_left"] == 1
+    assert result["budget"]["searches_left"] == 1
+
+
+async def test_recommendations_begin_with_one_focused_step(request_data, monkeypatch):
+    from research_agent.agent import prompts
+
+    steps = []
+    request_data.prompt = "2026 年顶会有哪些一张 4090 能做的 Agent 研究方向？"
+    request_data.memories = [{"kind": "direction", "content": "研究心电"}]
+
+    async def fake_role(request, role, content, *args, **kwargs):
+        if role == prompts.SKILL_ROUTER:
+            return '{"mode":"research","search_scope":"broad","recommendations":true}'
+        if role == prompts.PLANNER:
+            assert '"available_step_slots": 1' in content
+            assert "历史或长期记忆联想到的专题" in content
+            return '{"steps":["验证三个单卡可行方向","额外检索心电论文"]}'
+        if role == prompts.EXECUTOR:
+            assert request.search_scope == "focused"
+            steps.append(content)
+            return '{"result":"三个方向和证据","remaining_steps":[]}'
+        assert role == prompts.SUPERVISOR
+        return "按一张卡可行性列出三个方向。"
+
+    monkeypatch.setattr("research_agent.agent.runtime.call_role", fake_role)
+    events = [event async for event in run_agent(request_data)]
+    assert events[-1]["type"] == "done"
+    assert len(steps) == 1 and steps[0].endswith("验证三个单卡可行方向")
+
+
+async def test_linked_clues_cross_check_before_finalizing_or_replanning(request_data, monkeypatch):
+    from research_agent.agent import prompts
+
+    request_data.prompt = "某年有人开创性观测彗星，同年一位不满二十岁的创业者创办出版社。公司叫什么？"
+    request_data.settings.agent_search_call_limit = 9
+    steps, queries = [], []
+
+    async def search(query, count):
+        queries.append(query)
+        return [{"url": f"https://example.org/{query}", "title": f"Source {query}"}]
+
+    async def role(request, role_prompt, content, max_turns, tools=None, **kwargs):
+        if role_prompt == prompts.SKILL_ROUTER:
+            return '{"mode":"general","search_scope":"focused","linked_clues":true,"recommendations":true}'
+        if role_prompt == prompts.SUPERVISOR:
+            assert "Arnoldo Mondadori Editore" in content and "未找到展览馆藏" in content
+            return "Arnoldo Mondadori Editore"
+        assert role_prompt == prompts.EXECUTOR
+        steps.append(content)
+        step = len(steps)
+        if step == 1:
+            monkeypatch.setattr(tools.provider, "search", search)
+            assert tools.search_limit == 3 and tools.search_reserve_left == 0
+            for index in range(3):
+                assert not (await tools.invoke("search_web", {"query": f"publisher{index}"}))["is_error"]
+            assert (await tools.invoke("search_web", {"query": "over-budget"}))["is_error"]
+            return json.dumps({
+                "result": "出版路线发现 1907 年候选",
+                "clue_evidence": [{
+                    "candidate": "1907", "clue": "不满二十岁的创业者", "status": "matched",
+                    "sources": ["S1", "S999"],
+                }],
+                "remaining_steps": [],
+            }, ensure_ascii=False)
+        if step == 2:
+            assert tools.search_limit == 6 and tools.search_calls == 3
+            assert "出版路线发现 1907 年候选" not in content
+            assert not (await tools.invoke("search_web", {"query": "astronomer"}))["is_error"]
+            return '{"result":"天文路线发现 1864 年，但人名国籍有冲突","remaining_steps":[]}'
+        if step == 3:
+            assert tools.search_limit == 9
+            assert "出版路线发现 1907 年候选" in content and "天文路线发现 1864 年" in content
+            assert '"sources": ["S1"]' in content and "S999" not in content
+            return '{"result":"核对 1907 年方法首创，候选为 Arnoldo Mondadori Editore","remaining_steps":["核对馆藏"]}'
+        assert content.endswith("核对馆藏")
+        return '{"result":"未找到展览馆藏","remaining_steps":[]}'
+
+    monkeypatch.setattr("research_agent.agent.runtime.call_role", role)
+    events = [event async for event in run_agent(request_data)]
+    assert len(steps) == 4
+    assert queries == ["publisher0", "publisher1", "publisher2", "astronomer"]
+    assert [event["text"] for event in events if event["type"] == "delta"] == [
+        "Arnoldo Mondadori Editore",
+    ]
+
+
+async def test_batch_search_deduplicates_and_charges_each_uncached_query(request_data, monkeypatch):
+    request_data.settings.agent_search_call_limit = 2
+    request_data.settings.agent_search_reserve = 0
+    tools = RunTools(request_data, asyncio.Queue())
+    calls = []
+
+    async def search(query, count):
+        calls.append((query, count))
+        return [{"url": "https://example.org/source", "title": "Source"}]
+
+    monkeypatch.setattr(tools.provider, "search", search)
+    result = await tools.invoke("search_web", '{"queries":["one","one ","two","three"]}')
+    assert result["is_error"] and calls == []
+    result = await tools.invoke("search_web", '{"queries":["one","two","three"]}')
+    payload = json.loads(result["content"][0]["text"])
+    assert [len(query["results"]) for query in payload["queries"]] == [1, 0]
+    assert payload["errors"][0]["query"] == "three"
+    assert calls == [("one", 3), ("two", 3)] and tools.search_calls == 2
+    assert not (await tools.invoke("search_web", '{"query":"one","count":3}'))["is_error"]
+    assert len(calls) == 2
+
+
+async def test_batch_search_caps_candidates_across_queries(request_data, monkeypatch):
+    tools = RunTools(request_data, asyncio.Queue())
+
+    async def search(query, count):
+        return [
+            {"url": f"https://example.org/{query}/{index}", "title": f"{query} {index}"}
+            for index in range(count)
+        ]
+
+    monkeypatch.setattr(tools.provider, "search", search)
+    result = await tools.invoke("search_web", '{"queries":["a","b","c"],"count":10}')
+    payload = json.loads(result["content"][0]["text"])
+    assert [len(query["results"]) for query in payload["queries"]] == [3, 3, 2]
+    assert not payload["errors"] and len(tools.sources) == 30
 
 
 async def test_relevance_assessment_requires_real_source_and_hard_constraints(request_data):
@@ -612,6 +781,28 @@ async def test_internal_tool_transcript_is_not_delivered_as_an_answer(
     assert "call_00_read16000" not in final_args["input"]
     assert "fake_id" not in output
     assert output == ("已取得的论文依据。" if finalizer_echoes_trace else "结合论文的研究建议。")
+
+
+async def test_search_previews_keep_research_evidence_available_locally(request_data, monkeypatch):
+    tools = RunTools(request_data, asyncio.Queue())
+    text = "a" * 1500 + "关键实验数字是 85.78。" + "z" * 8500
+    calls = []
+
+    async def search(query, count):
+        calls.append(query)
+        return [{"url": "https://example.org/paper", "title": "Paper", "text": text}]
+
+    monkeypatch.setattr(tools.provider, "search", search)
+    result = await tools.invoke("search_web", {"query": "paper"})
+    candidate = json.loads(result["content"][0]["text"])[0]
+    assert len(candidate["text"]) == candidate["next_offset"] == 1000
+    read = await tools.invoke("read_source", {
+        "source_id": candidate["source_id"], "offset": candidate["next_offset"],
+    })
+    excerpt = json.loads(read["content"][0]["text"])
+    assert "关键实验数字是 85.78" in excerpt["text"]
+    assert excerpt["next_offset"] == 7000
+    assert calls == ["paper"] and tools.search_calls == 1 and tools.fetch_calls == 0
 
 
 async def test_search_count_cache_and_soft_stop(request_data, monkeypatch):
@@ -954,6 +1145,33 @@ async def test_context_notes_persist_dedupe_and_load_relevantly(request_data, tm
         )
         == 0
     )
+
+
+async def test_context_note_embeddings_are_reused_within_a_workspace(request_data, monkeypatch):
+    from research_agent.agent.context_store import append_notes, load_relevant_notes
+    from research_agent.retrieval import KnowledgeStore
+
+    request_data.settings.embedding_api_key = "test"
+    request_data.settings.embedding_base_url = "https://example.org"
+    request_data.settings.embedding_model = "test"
+    append_notes(request_data.workspace, [
+        {"type": "fact", "content": "ECG dataset size is 250000", "evidence": "250000"},
+        {"type": "fact", "content": "Validation preceded testing", "evidence": "Validation"},
+    ])
+    batches = []
+
+    async def embed(self, texts):
+        batches.append(texts)
+        return [[1, 1] for _ in texts]
+
+    monkeypatch.setattr(KnowledgeStore, "_embed", embed)
+    await load_relevant_notes(request_data, 4000)
+    await load_relevant_notes(request_data, 4000)
+    assert len(batches) == 1 and len(batches[0]) == 3
+    request_data.prompt = "重新比较 ECG 实验"
+    await load_relevant_notes(request_data, 4000)
+    assert batches[-1] == [request_data.prompt]
+    assert len(batches) == 2
 
 
 async def test_remember_context_after_reply_persists_validated_notes(

@@ -8,11 +8,24 @@ OpenAI trace export is disabled; authenticated local trace events are stored in 
 Research tasks use **Plan-and-Execute**. The planner proposes an ordered set of steps
 from the user request and available context. The runtime executes one step at a time in
 the Agents SDK. Within each step, the supervisor observes tool results and can change
-queries, read sources, delegate, or stop. After each step, the planner receives its
-report and a source excerpt and can retain, reorder, add, or remove pending steps.
+queries, read sources, delegate, or stop. Each step returns its report and revised
+pending steps together. If the step does not return a valid update, the planner can
+recover the remaining plan from the report and source excerpts.
 Steps, planning updates, and tool calls appear in the execution trace. The supervisor
 delivers the final answer from the reports, sources, and artifact references. Everyday
 questions use a shorter tool-capable flow.
+
+Recommendation tasks start with one focused research step. Additional steps are
+available when a source or constraint could materially change the recommendation.
+User history and memory help interpret relevant context. The current request defines
+which topics to investigate. Systematic reviews keep the full planning workflow.
+
+Linked-clue identification starts with an entity lookup and an independent lookup
+of the other clues, then cross-checks their candidate years, places, or people.
+The opening steps share the supervisor's search allowance and reserve room for
+verification. Later steps can be added by the same replanning mechanism.
+Clue reports distinguish matching evidence, conflicts, and gaps, tied to sources
+already retrieved in the run.
 
 Specialist roles remain as optional, bounded delegations via the `delegate_task` tool:
 `investigate` (文献搜寻与证据检索, search plus document reading), `review` (独立复核,
@@ -26,8 +39,14 @@ logged server-side for diagnosis.
 The supervisor's search and tool usage accumulates across plan steps. Each delegation
 starts with fresh search, reserve, fetch, and tool-call counters. The run shares its
 source ledger, artifacts, cache, time limit, and delegation limit. A cached result
-uses no search quota. Budget information is refreshed before each model call. An
+uses no search quota. The initial input carries the starting budget and each tool
+result carries the updated budget, so model requests retain a stable message prefix. An
 executor that reaches its turn limit gets one tool-free pass over the evidence.
+Search candidates expose up to 1000 characters each. Use `read_source` to read
+the rest of the cached source, and fetch the original page when the evidence is incomplete.
+The web search tool accepts one query or a batch of up to three complementary
+queries in one ReAct turn. Each uncached query uses its own search allotment.
+The batch returns up to eight distinct candidates, interleaved by rank across queries.
 
 Tools are explicit function tools: public search/fetch, scoped document reading,
 Qdrant retrieval, selected skill reading, source relevance assessment, necessary user

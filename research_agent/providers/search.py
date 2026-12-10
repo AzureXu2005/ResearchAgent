@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 import httpx
 from defusedxml.ElementTree import fromstring
 
+from research_agent.api_usage import record_attempt, record_billable_request, record_response
 from research_agent.config import Settings
 
 
@@ -43,7 +44,7 @@ class SearchProvider:
         self.settings = settings
         self.transport = transport
 
-    async def _request(self, method: str, url: str, **kwargs) -> httpx.Response:
+    async def _request(self, method: str, url: str, *, service: str, **kwargs) -> httpx.Response:
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(35, connect=8),
             transport=self.transport,
@@ -52,12 +53,14 @@ class SearchProvider:
         ) as client:
             for attempt in range(2):
                 try:
+                    record_attempt(service)
                     response = await client.request(method, url, **kwargs)
                 except (httpx.TimeoutException, httpx.NetworkError) as exc:
                     if attempt == 1:
                         raise ProviderError("检索服务暂时无法连接，请稍后重试。") from exc
                     await asyncio.sleep(0.5 * (2**attempt))
                     continue
+                record_response(service, response)
                 if response.status_code in {429, 500, 502, 503, 504} and attempt < 1:
                     await asyncio.sleep(0.5 * (2**attempt))
                     continue
@@ -82,6 +85,7 @@ class SearchProvider:
         response = await self._request(
             "POST",
             f"{self.settings.deepseek_base_url.rstrip('/')}/v1/tools/search",
+            service="deepseek.search",
             headers=self._auth(),
             json={"query": query, "count": count, "need_content": True},
         )
@@ -89,6 +93,8 @@ class SearchProvider:
             values = response.json()["results"]
             if not isinstance(values, list):
                 raise ValueError
+            if response.status_code == 200 and values:
+                record_billable_request("deepseek.search")
             return [
                 {
                     "title": str(v.get("title", "")),
@@ -111,15 +117,19 @@ class SearchProvider:
         response = await self._request(
             "POST",
             f"{self.settings.deepseek_base_url.rstrip('/')}/v1/tools/fetch",
+            service="deepseek.fetch",
             headers=self._auth(),
             json={"url": url},
         )
         try:
             result = response.json()
+            content = result["content"]
+            if response.status_code == 200 and isinstance(content, str) and content.strip():
+                record_billable_request("deepseek.fetch")
             return {
                 "url": url,
                 "title": str(result.get("title", "")),
-                "text": str(result["content"]),
+                "text": str(content),
                 "provider": "deepseek_fetch",
             }
         except (KeyError, ValueError, TypeError) as exc:
@@ -131,6 +141,7 @@ class SearchProvider:
         response = await self._request(
             "GET",
             "https://export.arxiv.org/api/query",
+            service="arxiv.search",
             params={
                 "search_query": query,
                 "start": 0,
@@ -169,16 +180,19 @@ class SearchProvider:
         except Exception as exc:
             raise ProviderError("arXiv 返回了无法解析的数据。") from exc
 
-    async def tavily(self, query: str, count: int = 8) -> list[dict]:
+    async def tavily(self, query: str, count: int = 8, *, depth: str = "basic") -> list[dict]:
         if not self.settings.tavily_api_key:
             raise ProviderError("Tavily 未配置，可使用 DeepSeek 或 arXiv。")
         if not query.strip() or len(query) > 400 or not 1 <= count <= 20:
             raise ValueError("Tavily 搜索式过长或结果数超限。")
+        if depth not in {"basic", "advanced"}:
+            raise ValueError("Tavily 检索深度须为 basic 或 advanced。")
         response = await self._request(
             "POST",
             "https://api.tavily.com/search",
+            service=f"tavily.search.{depth}",
             headers={"Authorization": f"Bearer {self.settings.tavily_api_key}"},
-            json={"query": query, "max_results": count, "search_depth": "advanced"},
+            json={"query": query, "max_results": count, "search_depth": depth},
         )
         try:
             return [

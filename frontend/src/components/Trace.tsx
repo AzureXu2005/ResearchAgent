@@ -9,6 +9,7 @@ interface Step {
 }
 const display = (value: unknown) => typeof value === 'string' ? value : JSON.stringify(value, null, 2) || '暂无数据';
 const states: Record<string, string> = { running: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消' };
+const phases = { foreground: '本轮执行', memory: '长期记忆', context: '会话笔记' };
 const tabs = ['概览', '参数', '结果', 'Schema', '计时'];
 
 export default function Trace({ runId, events, active }: { runId?: string; events: RunEvent[]; active: boolean }) {
@@ -43,8 +44,20 @@ export default function Trace({ runId, events, active }: { runId?: string; event
   const visible = steps.filter(step => `${step.name} ${display(step.input)} ${display(step.output)}`.toLowerCase().includes(filter.toLowerCase()));
   const detail = steps.find(step => step.id === selected) || visible.at(-1);
   const elapsed = steps.filter(step => step.kind === 'agent').reduce((sum, step) => sum + (step.duration_ms || 0), 0);
+  const usage = all.filter(event => event.type === 'api_usage' && event.usage);
   return <section className="trace" aria-label="执行轨迹">
     <div className="trace-toolbar"><span><Clock3 size={16} />阶段累计 {(elapsed / 1000).toFixed(1)}s</span><span><Sparkles size={16} />阶段 {steps.filter(s => s.kind === 'agent').length}</span><span><Layers size={16} />调用 {steps.filter(s => s.kind === 'tool').length}</span><label className="trace-search"><Search size={16} /><input aria-label="搜索执行轨迹" placeholder="搜索步骤、参数或结果" value={filter} onChange={e => setFilter(e.target.value)} /></label></div>
+    {!!usage.length && <details className="trace-usage"><summary>API 用量</summary>
+      {usage.map(event => <div key={event.seq}><strong>{event.phase ? phases[event.phase] : '执行'}</strong>
+        <ul>{Object.entries(event.usage || {}).map(([service, entry]) => <li key={service}>
+          <span>{service}</span> · 请求 {entry.attempts ?? 0} 次，成功 {entry.successes ?? 0} 次
+          {(service === 'deepseek.search' || service === 'deepseek.fetch') && ` · 符合计费条件 ${entry.billable_requests ?? 0} 次`}
+          {entry.input_tokens !== undefined && ` · 输入 ${entry.input_tokens.toLocaleString()} tokens`}
+          {entry.cached_input_tokens !== undefined && `（缓存命中 ${entry.cached_input_tokens.toLocaleString()}）`}
+          {entry.output_tokens !== undefined && ` · 输出 ${entry.output_tokens.toLocaleString()} tokens`}
+        </li>)}</ul>
+      </div>)}
+    </details>}
     <div className="trace-timeline" aria-label="调用顺序概览">{['input', 'agent', 'tool'].map(kind => <div className={`timeline-row ${kind}`} key={kind}><span>{kind === 'input' ? '输入' : kind === 'agent' ? '模型' : '工具'}</span><div className="timeline-track">{kind === 'input' ? <i className="input-mark" /> : steps.map((step, index) => step.kind === kind && <button key={step.id} title={`${step.name} · ${states[step.status]}`} aria-label={`定位 ${step.name} 第 ${index + 1} 步`} onClick={() => setSelected(step.id)} className={`${step.status} ${detail?.id === step.id ? 'selected' : ''}`} style={{ left: `${index / Math.max(steps.length, 1) * 95}%`, width: `${Math.max(1, 90 / Math.max(steps.length, 1))}%` }} />)}</div></div>)}</div>
     {error && <p role="alert" className="notice error">{error}</p>}
     {all.filter(event => event.type === 'error').map(event => <p key={event.seq} role="alert" className="notice error">{event.message}</p>)}

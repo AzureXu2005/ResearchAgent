@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
+from research_agent.api_usage import collect_api_usage
 from research_agent.documents import Page, chunk_pages, extract_document
 from research_agent.memory_index import (
     MemoryIndex,
@@ -127,6 +128,22 @@ class JobManager:
                 run.status, run.error = status, error
                 db.commit()
 
+    @asynccontextmanager
+    async def track_api_usage(self, run_id, phase):
+        with collect_api_usage() as counts:
+            try:
+                yield
+            finally:
+                if counts:
+                    try:
+                        self.emit(run_id, {"type": "api_usage", "phase": phase, "usage": dict(counts)})
+                    except Exception:
+                        logger.warning("Could not persist run API usage")
+
+    async def tracked_background(self, run_id, phase, job, *args):
+        async with self.track_api_usage(run_id, phase):
+            await job(*args)
+
     async def update_memory(self, request):
         from research_agent.agent.runtime import remember_after_reply
 
@@ -137,11 +154,12 @@ class JobManager:
             lock = self.memory_locks.setdefault(request.user_id, asyncio.Lock())
             async with lock, asyncio.timeout(90):
                 saved = await remember_after_reply(request)
-                removed = await consolidate_memories(self.sessions, request)
+                if saved:
+                    removed = await consolidate_memories(self.sessions, request)
         except Exception:
             logger.warning("Background memory update failed")
-        if saved or removed:
-            self.queue_memory_sync(request.user_id)
+        if (saved or removed) and self.memory_index.configured:
+            await self.sync_memory_index(request.user_id)
 
     def queue_memory_sync(self, user_id: str):
         if self.memory_index.configured:
@@ -192,7 +210,7 @@ class JobManager:
                 from research_agent.agent import run_agent
 
                 runner = self.runner or run_agent
-                async with self.active_timeout(request):
+                async with self.track_api_usage(run_id, "foreground"), self.active_timeout(request):
                     request.memories = await self.load_memories(request.user_id, request.prompt)
                     async for event in runner(request):
                         kind = event.get("type")
@@ -269,9 +287,15 @@ class JobManager:
         if completed and text_parts:
             final_text = "".join(text_parts)
             if request.remember:
-                self.start(f"memory:{run_id}", self.update_memory(request))
+                self.start(
+                    f"memory:{run_id}",
+                    self.tracked_background(run_id, "memory", self.update_memory, request),
+                )
             # Durable per-conversation context notes, loaded selectively next turn.
-            self.start(f"context:{run_id}", self.update_context(request, final_text))
+            self.start(
+                f"context:{run_id}",
+                self.tracked_background(run_id, "context", self.update_context, request, final_text),
+            )
 
     @staticmethod
     async def _watch_active(request, worker):

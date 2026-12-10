@@ -62,6 +62,10 @@ npm --prefix frontend run build
 | 临时工作区 | `SCRATCH_RETENTION_DAYS` 默认 7 天。服务启动后定时清理闲置会话的临时文件，图形、Word 等正式产物保存在数据库中。 |
 | 检索预算 | `AGENT_SEARCH_CALL_LIMIT` 限制单次 Agent 调用的基础查询次数。主管跨计划步骤累计用量，每次委派有自己的搜索额度。单项任务最多 3 次、普通主题最多 6 次，大范围调研可用完整基础额度。额外查询由 `AGENT_SEARCH_RESERVE` 限制，需要说明证据缺口。 |
 
+在「执行轨迹 → API 用量」可以查看本轮各供应商的 HTTP 请求次数、模型输入与输出 token、缓存命中及搜索和抓取符合计费条件的次数。背景记忆和笔记操作单独记录，完成后可刷新轨迹查看。旧任务没有 token 用量记录。
+
+DeepSeek 对模型 token 和客户端直接搜索、网页抓取分别计费。搜索和抓取只有 HTTP 200 且返回有效结果时计费。Tavily 默认使用单积分的 basic，关键证据仍有缺口时可以用 advanced。以供应商账单为准。 [DeepSeek 模型定价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) · [搜索与抓取定价](https://api-docs.deepseek.com/zh-cn/guides/search/#计费) · [Tavily 积分](https://docs.tavily.com/documentation/api-credits)
+
 ## 开发与部署
 
 后端使用 FastAPI 和 OpenAI Agents SDK，通过 DeepSeek 提供模型能力。前端使用 React、TypeScript 和 Vite。

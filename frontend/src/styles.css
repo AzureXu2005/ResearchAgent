@@ -28,6 +28,9 @@
 .trace-layout .context-panel { display: none; }
 .trace-toolbar { display: flex; align-items: center; gap: 22px; font-size: 12px; color: #687384; padding: 12px 0; flex-wrap: wrap; }
 .trace-toolbar > span { display: inline-flex; align-items: center; gap: 6px; }
+.trace-usage { margin: 0 0 12px; font-size: 12px; color: #465367; overflow-wrap: anywhere; }
+.trace-usage summary { cursor: pointer; padding: 6px 0; }
+.trace-usage ul { margin: 4px 0 10px; padding-left: 18px; }
 .trace-search { display: flex; align-items: center; gap: 7px; margin-left: auto; border: 1px solid var(--border); padding: 0 9px; border-radius: 6px; }
 .trace-search input { width: 230px; padding: 6px 0; min-height: 30px; border: 0; font-size: 12px; }
 .trace-timeline { padding: 16px 12px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 16px; }

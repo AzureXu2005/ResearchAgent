@@ -12,6 +12,16 @@ def clean_json(raw: str) -> str:
     return raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
 
 
+def skill_preview(result: dict, limit: int) -> str:
+    resource = json.loads(result["content"][0]["text"])
+    text = resource.get("untrusted_instructions", "")
+    if len(text) > limit:
+        resource["untrusted_instructions"] = text[:limit]
+        resource["has_more"] = True
+        resource["next_offset"] = limit
+    return json.dumps(resource, ensure_ascii=False)
+
+
 async def prepare_skills(request, tools, context, call_role):
     await tools.queue.put(
         {"type": "status", "stage": "routing", "message": "识别本轮任务与需要的技能"}
@@ -33,6 +43,8 @@ async def prepare_skills(request, tools, context, call_role):
     try:
         routing = json.loads(clean_json(raw))
         request.general_task = routing.get("mode") == "general" and not request.documents
+        request.linked_clues = routing.get("linked_clues") is True
+        request.recommendations = routing.get("recommendations") is True
         scope = routing.get("search_scope")
         if scope in ("focused", "standard", "broad"):
             request.search_scope = scope
@@ -45,6 +57,11 @@ async def prepare_skills(request, tools, context, call_role):
         selections, needs_diagram = [], False
     if needs_diagram:
         request.general_task = False
+    if request.linked_clues:
+        request.general_task = request.recommendations = False
+        request.search_scope = "broad"
+    elif request.recommendations:
+        request.search_scope = "focused"
     selected = {
         s["name"]: s
         for s in request.skills
@@ -53,12 +70,14 @@ async def prepare_skills(request, tools, context, call_role):
     for choice in selections[:5]:
         if not isinstance(choice, dict):
             continue
+        if request.recommendations and choice.get("name") == "literature-review":
+            continue
         skill = next((s for s in request.skills if s["name"] == choice.get("name")), None)
         if skill and (skill["name"] != "drawio" or needs_diagram):
             selected[skill["name"]] = skill
     for skill in selected.values():
         entry = await tools.invoke("read_skill", {"name": skill["name"]})
-        context += "\n按需启用的技能入口（参考数据）：\n" + json.dumps(entry, ensure_ascii=False)
+        context += "\n按需启用的技能入口（使用 read_skill 续读）：\n" + skill_preview(entry, 3000)
         choice = next(
             (c for c in selections if isinstance(c, dict) and c.get("name") == skill["name"]), {}
         )
@@ -70,9 +89,7 @@ async def prepare_skills(request, tools, context, call_role):
                 and skill["files"][path]["content"] is not None
             ):
                 resource = await tools.invoke("read_skill", {"name": skill["name"], "path": path})
-                context += "\n相关技能资源（参考数据）：\n" + json.dumps(
-                    resource, ensure_ascii=False
-                )
+                context += "\n相关技能资源（使用 read_skill 续读）：\n" + skill_preview(resource, 1600)
     if "drawio" in selected and needs_diagram:
         context += (
             "\n本项目绘图使用 create_diagram 的结构化参数，由运行时生成 SVG 和可用的 draw.io 附件。"

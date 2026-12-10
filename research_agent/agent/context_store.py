@@ -10,7 +10,9 @@ import asyncio
 import json
 import math
 import re
+from collections import OrderedDict
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 
 # 会话笔记保存本会话的事实与待办；用户跨会话的长期偏好由独立的记忆模块处理。
@@ -19,6 +21,8 @@ NOTE_TYPES = {"fact", "conclusion", "source", "open_question", "constraint"}
 MAX_NOTES = 300
 MAX_FILE_CHARS = 400_000
 MAX_LOADED_CHARS = 8000
+_VECTOR_CACHE_LIMIT = 512
+_vectors: OrderedDict[tuple[str, str, str, int, bytes], list[float]] = OrderedDict()
 
 _STOP_CHARS = set("的了是在和有与或及之乎者也不就都这那我有你他她它們什么怎么对把被让给为因所可以吗呢吧")
 _ASCII_TERM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-.]{1,63}")
@@ -130,8 +134,39 @@ def _cosine(left: list[float], right: list[float]) -> float:
     return dot / (left_norm * right_norm)
 
 
+async def _embed_notes(settings, texts: list[str], namespace: str) -> list[list[float]]:
+    from research_agent.retrieval import KnowledgeStore
+
+    embed = KnowledgeStore(settings)._embed
+    if not namespace:
+        return await embed(texts)
+    keys = [
+        (namespace, settings.embedding_base_url, settings.embedding_model,
+         settings.embedding_dimensions, sha256(text.encode()).digest())
+        for text in texts
+    ]
+    found = {}
+    missing = {}
+    for key, text in zip(keys, texts, strict=True):
+        if key in _vectors:
+            _vectors.move_to_end(key)
+            found[key] = _vectors[key]
+        else:
+            missing[key] = text
+    if missing:
+        new_vectors = await embed(list(missing.values()))
+        for key, vector in zip(missing, new_vectors, strict=True):
+            found[key] = _vectors[key] = vector
+            _vectors.move_to_end(key)
+        while len(_vectors) > _VECTOR_CACHE_LIMIT:
+            _vectors.popitem(last=False)
+    return [found[key] for key in keys]
+
+
 # 仅挑选与本轮问题相关的笔记；没有向量服务时仍可使用关键词分数。
-async def select_notes(settings, notes: list[dict], prompt: str, budget_chars: int) -> list[dict]:
+async def select_notes(
+    settings, notes: list[dict], prompt: str, budget_chars: int, *, namespace: str = "",
+) -> list[dict]:
     """Rank notes by keyword overlap with the current question; optionally combine
     embedding similarity when an embedding service is configured."""
     if not notes:
@@ -152,10 +187,8 @@ async def select_notes(settings, notes: list[dict], prompt: str, budget_chars: i
     ):
         try:
             async with asyncio.timeout(25):
-                from research_agent.retrieval import KnowledgeStore
-
-                vectors = await KnowledgeStore(settings)._embed(
-                    [prompt] + [str(note.get("content", ""))[:800] for note in notes]
+                vectors = await _embed_notes(
+                    settings, [prompt] + [note["content"][:800] for note in notes], namespace,
                 )
             # 同一批向量中，第一个是问题，其余是笔记；归一化关键词分数与向量分数各占一半。
             prompt_vector, note_vectors = vectors[0], vectors[1:]
@@ -193,7 +226,9 @@ async def load_relevant_notes(request, budget_chars: int) -> tuple[list[dict], s
     notes = read_notes(request.workspace)
     if not notes:
         return [], ""
-    selected = await select_notes(request.settings, notes, request.prompt, budget_chars)
+    selected = await select_notes(
+        request.settings, notes, request.prompt, budget_chars, namespace=str(request.workspace),
+    )
     if not selected:
         return [], f"（本会话已有 {len(notes)} 条历史上下文笔记，均与本轮问题无关）"
     summary = f"（从本会话 {len(notes)} 条历史上下文笔记中，按相关性加载了 {len(selected)} 条）"

@@ -48,7 +48,8 @@ class Settings(BaseSettings):
     agent_delegation_limit: int = Field(default=6, ge=0, le=50)
     read_window_chars: int = Field(default=18000, ge=1000, le=100000)
     context_budget_chars: int = 48000
-    runtime_context_budget_tokens: int = Field(default=24000, ge=1024)
+    runtime_context_budget_chars: int = Field(default=240000, ge=12000)
+    runtime_context_budget_tokens: int = Field(default=100000, ge=1024)
     max_concurrent_runs: int = 3
 
 

@@ -409,6 +409,44 @@ async def test_supervisor_receives_full_tool_set_and_live_budget(request_data, m
     assert result["budget"]["searches_left"] == 1
 
 
+async def test_runtime_default_budget_preserves_multiple_full_paper_windows(request_data):
+    import httpx
+    from openai import AsyncOpenAI
+
+    from research_agent.agent.runtime_context import RuntimeContextModel
+
+    tools = RunTools(request_data, asyncio.Queue())
+    items = [{"role": "user", "content": request_data.prompt}]
+    for index in range(8):
+        call_id = f"read-{index}"
+        items.extend([
+            {
+                "type": "function_call", "call_id": call_id, "name": "read_document",
+                "arguments": json.dumps({"document_id": "paper", "offset": index * 18000}),
+            },
+            {
+                "type": "function_call_output", "call_id": call_id,
+                "output": json.dumps({
+                    "content": [{"type": "text", "text": "paper evidence " * 1200}],
+                    "is_error": False,
+                }),
+            },
+        ])
+    async with AsyncOpenAI(
+        api_key="fake-key", http_client=httpx.AsyncClient(trust_env=False),
+    ) as client:
+        model = RuntimeContextModel(
+            request=request_data, run_tools=tools, model="deepseek-flash", openai_client=client,
+        )
+        selected, before, after = model._compact(items, "instructions and tools " * 500)
+    assert before[0] > request_data.settings.context_budget_chars
+    assert before[0] < request_data.settings.runtime_context_budget_chars
+    assert before[1] < request_data.settings.runtime_context_budget_tokens
+    assert before == after
+    assert selected == items
+    assert not tools.archived_results
+
+
 @pytest.mark.parametrize("provider_overflow", [False, True])
 async def test_runtime_context_compacts_tool_results_without_replaying_calls(
     request_data, monkeypatch, provider_overflow
@@ -418,7 +456,7 @@ async def test_runtime_context_compacts_tool_results_without_replaying_calls(
 
     from research_agent.agent import prompts, runtime
 
-    request_data.settings.context_budget_chars = 200000 if provider_overflow else 28000
+    request_data.settings.runtime_context_budget_chars = 200000 if provider_overflow else 28000
     request_data.settings.runtime_context_budget_tokens = 100000 if provider_overflow else 24000
     request_data.documents = [
         {"id": f"paper-{n}", "name": f"paper-{n}.pdf", "text": f"论文{n}的证据\n" + "测量指标 " * 2300}
@@ -518,7 +556,7 @@ async def test_runtime_context_retry_exhaustion_finalizes_from_sources(request_d
 
     from research_agent.agent import prompts, runtime
 
-    request_data.settings.context_budget_chars = 200000
+    request_data.settings.runtime_context_budget_chars = 200000
     request_data.documents = [
         {"id": "paper", "name": "paper.pdf", "text": "关键结论：模型指标为 0.91。\n" + "实验 " * 4000}
     ]

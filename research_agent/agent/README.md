@@ -52,8 +52,8 @@ result carries the updated budget, so model requests retain a stable message pre
 executor that reaches its turn limit gets one tool-free pass over the evidence.
 Before every non-streaming model request, `RuntimeContextModel` estimates the
 length of instructions, tool schemas, and accumulated SDK input. It uses
-`CONTEXT_BUDGET_CHARS` (default 48000) and
-`RUNTIME_CONTEXT_BUDGET_TOKENS` (default 24000 estimated input tokens) as soft
+`RUNTIME_CONTEXT_BUDGET_CHARS` (default 240000) and
+`RUNTIME_CONTEXT_BUDGET_TOKENS` (default 100000 estimated input tokens) as soft
 limits. Old tool results are shortened first, retaining their source information,
 call IDs, and budget. The latest two results are retained when space permits.
 The original SDK history and source ledger remain intact, and compressed

@@ -108,7 +108,7 @@ class RuntimeContextModel(OpenAIChatCompletionsModel):
         super().__init__(**kwargs)
         self._request = request
         self._run_tools = run_tools
-        self._chars = max(12000, request.settings.context_budget_chars)
+        self._chars = request.settings.runtime_context_budget_chars
         self._tokens = request.settings.runtime_context_budget_tokens
 
     def _measure(self, items, fixed: str) -> tuple[int, int]:

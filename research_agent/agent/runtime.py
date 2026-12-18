@@ -18,7 +18,6 @@ from agents import (
     Agent,
     MaxTurnsExceeded,
     ModelSettings,
-    OpenAIChatCompletionsModel,
     RunConfig,
     Runner,
 )
@@ -31,6 +30,7 @@ from research_agent.agent.context_store import NOTE_TYPES, append_notes, load_re
 from research_agent.agent.document_reader import DocumentReader
 from research_agent.agent.plan import PlanStep, plan_step, unique_steps
 from research_agent.agent.preparation import clean_json, ensure_diagram, prepare_skills
+from research_agent.agent.runtime_context import RuntimeContextExceeded, RuntimeContextModel
 from research_agent.agent.task_state import TaskState, resume_requested
 from research_agent.agent.tools import RunTools
 from research_agent.api_usage import chat_usage_hooks
@@ -244,7 +244,7 @@ async def _query_role(
         if role_prompt == prompts.GENERAL:
             functions = [
                 f for f in functions
-                if f.name in {"search_web", "fetch_page", "read_source", "read_skill"}
+                if f.name in {"search_web", "fetch_page", "read_source", "read_skill", "read_tool_result"}
             ]
         base_instructions = prompts.TRUST + "\n" + role_prompt
         if role_prompt in {prompts.SUPERVISOR, prompts.EXECUTOR}:
@@ -276,7 +276,9 @@ async def _query_role(
         agent = Agent(
             name=role_name(role_prompt),
             instructions=base_instructions,
-            model=OpenAIChatCompletionsModel(
+            model=RuntimeContextModel(
+                request=request,
+                run_tools=tools,
                 model=request.settings.deepseek_model,
                 openai_client=client,
             ),
@@ -307,6 +309,12 @@ async def _query_role(
                     request, role_prompt, content, tools,
                     [*prior_items, *exc.run_data.new_items], "turn_budget_reached",
                 )
+            except RuntimeContextExceeded as exc:
+                if tools and tools.sources:
+                    return await _finalize_role(
+                        request, role_prompt, content, tools, prior_items, "runtime_context_exceeded",
+                    )
+                raise AgentFailure(str(exc)) from None
             except Exception as exc:
                 if not attempt:
                     raise

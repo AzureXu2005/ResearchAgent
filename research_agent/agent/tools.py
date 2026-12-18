@@ -72,6 +72,9 @@ class RunTools:
         self.search_finished = False
         self.fetch_calls = 0
         self.document_reads = 0
+        # Full SDK tool outputs retained only in this agent scope, for runtime
+        # context compression and bounded local replay of evidence.
+        self.archived_results: dict[str, str] = {}
         self.reader = DocumentReader()
         self._search_notice_sent = False
 
@@ -381,7 +384,7 @@ class RunTools:
                 "status": "failed" if error else "completed",
                 "duration_ms": round((monotonic() - started) * 1000),
                 "output": {k: v for k, v in payload.items() if k != "text"}
-                if name in SCRATCH_TOOLS else payload,
+                if name in SCRATCH_TOOLS or name == "read_tool_result" else payload,
             }
         )
         return self.result(payload, error)
@@ -476,6 +479,17 @@ class RunTools:
             return {
                 **source, "text": text[offset:end], "offset": offset,
                 "next_offset": end if end < len(text) else None,
+            }
+        if name == "read_tool_result":
+            raw = self.archived_results.get(args["result_id"])
+            if raw is None:
+                raise ValueError("该结果编号不属于当前 Agent 或不存在。")
+            offset = max(0, args.get("offset", 0))
+            end = min(len(raw), offset + SOURCE_WINDOW_CHARS)
+            return {
+                "result_id": args["result_id"], "text": raw[offset:end], "offset": offset,
+                "total_characters": len(raw),
+                "next_offset": end if end < len(raw) else None,
             }
         # offset 是字符偏移量：每次只返回一个窗口，并告知是否还有后续正文。
         if name == "fetch_page":
@@ -839,6 +853,19 @@ class RunTools:
                         "offset": {"type": "integer", "minimum": 0},
                     },
                     "required": ["source_id"],
+                },
+            ),
+            (
+                "read_tool_result",
+                "回读运行时上下文压缩保留的本 Agent 原始工具返回。只接受压缩结果给出的 result_id，"
+                "按 offset 分段读取；不重新执行原工具，不消耗搜索额度。",
+                {
+                    "type": "object",
+                    "properties": {
+                        "result_id": {"type": "string"},
+                        "offset": {"type": "integer", "minimum": 0},
+                    },
+                    "required": ["result_id"],
                 },
             ),
             (

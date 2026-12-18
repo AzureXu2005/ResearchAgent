@@ -1,7 +1,7 @@
 # Agent runtime
 
 This module uses **OpenAI Agents SDK** (`openai-agents`) with an explicit
-`OpenAIChatCompletionsModel` and request-scoped `AsyncOpenAI` client targeting DeepSeek.
+`OpenAIChatCompletionsModel` subclass and request-scoped `AsyncOpenAI` client targeting DeepSeek.
 No OpenAI model key, Claude CLI, or Anthropic endpoint is required.
 OpenAI trace export is disabled; authenticated local trace events are stored in SQLite.
 
@@ -50,6 +50,19 @@ source ledger, artifacts, cache, time limit, and delegation limit. A cached resu
 uses no search quota. The initial input carries the starting budget and each tool
 result carries the updated budget, so model requests retain a stable message prefix. An
 executor that reaches its turn limit gets one tool-free pass over the evidence.
+Before every non-streaming model request, `RuntimeContextModel` estimates the
+length of instructions, tool schemas, and accumulated SDK input. It uses
+`CONTEXT_BUDGET_CHARS` (default 48000) and
+`RUNTIME_CONTEXT_BUDGET_TOKENS` (default 24000 estimated input tokens) as soft
+limits. Old tool results are shortened first, retaining their source information,
+call IDs, and budget. The latest two results are retained when space permits.
+The original SDK history and source ledger remain intact, and compressed
+results can be read locally with `read_tool_result` in the same agent scope.
+Compaction uses deterministic excerpts without an additional LLM call.
+A provider context-limit rejection triggers at most one smaller retry of that
+model request, not a replay of the research tools. If it still fails, the agent
+can finalize from the source ledger. The estimate is not a provider tokenizer,
+and protected inputs can exceed the soft limits.
 Search candidates expose up to 1000 characters each. Use `read_source` to read
 the rest of the cached source, and fetch the original page when the evidence is incomplete.
 The web search tool accepts one query or a batch of up to three complementary

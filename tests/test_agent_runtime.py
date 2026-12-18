@@ -409,6 +409,160 @@ async def test_supervisor_receives_full_tool_set_and_live_budget(request_data, m
     assert result["budget"]["searches_left"] == 1
 
 
+@pytest.mark.parametrize("provider_overflow", [False, True])
+async def test_runtime_context_compacts_tool_results_without_replaying_calls(
+    request_data, monkeypatch, provider_overflow
+):
+    import httpx
+    from openai import AsyncOpenAI
+
+    from research_agent.agent import prompts, runtime
+
+    request_data.settings.context_budget_chars = 200000 if provider_overflow else 28000
+    request_data.settings.runtime_context_budget_tokens = 100000 if provider_overflow else 24000
+    request_data.documents = [
+        {"id": f"paper-{n}", "name": f"paper-{n}.pdf", "text": f"论文{n}的证据\n" + "测量指标 " * 2300}
+        for n in range(3)
+    ]
+    tools = RunTools(request_data, asyncio.Queue())
+    requests = []
+    compacted_result = None
+    rejected = False
+    reads = 0
+
+    def handler(request):
+        nonlocal compacted_result, rejected, reads
+        body = json.loads(request.content)
+        requests.append(body)
+        messages = body["messages"]
+        assert request_data.prompt in json.dumps(messages, ensure_ascii=False)
+        call_ids = [
+            call["id"] for message in messages for call in message.get("tool_calls", [])
+        ]
+        assert [message["tool_call_id"] for message in messages if message["role"] == "tool"] == call_ids
+
+        records = []
+        for message in messages:
+            if message["role"] != "tool":
+                continue
+            result = json.loads(message["content"])
+            payload = json.loads(result["content"][0]["text"])
+            if payload.get("runtime_compacted"):
+                records.append(payload)
+        if provider_overflow and reads == 3 and not rejected:
+            assert not records
+            rejected = True
+            return httpx.Response(400, json={"error": {
+                "message": "Maximum context length exceeded",
+                "type": "invalid_request_error", "code": "context_length_exceeded",
+            }})
+
+        message, finish = {"role": "assistant", "content": None}, "tool_calls"
+        if reads < 3:
+            arguments = {"document_id": f"paper-{reads}"}
+            name, call_id = "read_document", f"read-{reads}"
+            reads += 1
+        elif compacted_result is None:
+            assert records, "a long ReAct history should be compacted"
+            compacted_result = records[0]
+            assert compacted_result["references"][0]["source_id"] == "S1"
+            assert compacted_result["references"][0]["document_id"] == "paper-0"
+            assert "论文0的证据" in compacted_result["preview"]
+            name, call_id = "read_tool_result", "cached-result"
+            arguments = {"result_id": compacted_result["result_id"], "offset": 0}
+        else:
+            last_result = json.loads(messages[-1]["content"])
+            payload = json.loads(last_result["content"][0]["text"])
+            assert "论文0的证据" in payload["text"]
+            assert payload["next_offset"] is not None
+            message, finish = {"role": "assistant", "content": "基于已取得的三篇论文证据完成分析。"}, "stop"
+        if finish == "tool_calls":
+            message["tool_calls"] = [{
+                "id": call_id, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }]
+        return httpx.Response(200, json={
+            "id": "chat-context", "object": "chat.completion", "created": 1,
+            "model": "deepseek-flash",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        })
+
+    def client_factory(**kwargs):
+        kwargs["http_client"] = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        return AsyncOpenAI(**kwargs)
+
+    monkeypatch.setattr(runtime, "AsyncOpenAI", client_factory)
+    assert await _query_role(
+        request_data, prompts.DEEP_ANALYSIS, "精读三篇论文", 8, tools,
+    ) == "基于已取得的三篇论文证据完成分析。"
+    assert tools.document_reads == 3
+    assert tools.calls == 4
+    assert len(requests) == (6 if provider_overflow else 5)
+    assert len(tools.sources) == 3
+    assert "论文0的证据" in tools.archived_results[compacted_result["result_id"]]
+    assert len(tools.sources["paper-0:offset:0"]["text"]) > 10000
+    child = RunTools(request_data, asyncio.Queue(), parent=tools)
+    assert (await child.invoke("read_tool_result", {"result_id": compacted_result["result_id"]}))["is_error"]
+    events = []
+    while not tools.queue.empty():
+        events.append(await tools.queue.get())
+    code = "runtime_context_retry" if provider_overflow else "runtime_context_compacted"
+    compression = next(event for event in events if event.get("code") == code)
+    assert compression["input_characters_after"] < compression["input_characters_before"]
+
+
+async def test_runtime_context_retry_exhaustion_finalizes_from_sources(request_data, monkeypatch):
+    import httpx
+    from openai import AsyncOpenAI
+
+    from research_agent.agent import prompts, runtime
+
+    request_data.settings.context_budget_chars = 200000
+    request_data.documents = [
+        {"id": "paper", "name": "paper.pdf", "text": "关键结论：模型指标为 0.91。\n" + "实验 " * 4000}
+    ]
+    tools = RunTools(request_data, asyncio.Queue())
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "read-1", "type": "function",
+                "function": {"name": "read_document", "arguments": '{"document_id":"paper"}'},
+            }]}
+            finish = "tool_calls"
+        elif len(requests) in (2, 3):
+            return httpx.Response(400, json={"error": {
+                "message": "context length exceeded",
+                "code": "context_length_exceeded",
+            }})
+        else:
+            assert len(requests) == 4
+            assert not body.get("tools")
+            assert "模型指标为 0.91" in json.dumps(body["messages"], ensure_ascii=False)
+            message, finish = {"role": "assistant", "content": "已有证据显示指标为 0.91。"}, "stop"
+        return httpx.Response(200, json={
+            "id": "chat-overflow", "object": "chat.completion", "created": 1,
+            "model": "deepseek-flash",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        })
+
+    def client_factory(**kwargs):
+        kwargs["http_client"] = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        return AsyncOpenAI(**kwargs)
+
+    monkeypatch.setattr(runtime, "AsyncOpenAI", client_factory)
+    assert await _query_role(
+        request_data, prompts.DEEP_ANALYSIS, "分析实验", 6, tools,
+    ) == "已有证据显示指标为 0.91。"
+    assert tools.document_reads == tools.calls == 1
+    assert len(requests) == 4
+
+
 async def test_recommendations_begin_with_one_focused_step(request_data, monkeypatch):
     from research_agent.agent import prompts
 

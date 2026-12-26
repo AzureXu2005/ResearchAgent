@@ -23,7 +23,7 @@ from agents import (
 )
 from agents.tracing import set_trace_provider
 from agents.tracing.provider import DefaultTraceProvider
-from openai import AsyncOpenAI
+from openai import APIError, AsyncOpenAI
 
 from research_agent.agent import prompts
 from research_agent.agent.context_store import NOTE_TYPES, append_notes, load_relevant_notes
@@ -441,6 +441,7 @@ def role_name(prompt: str) -> str:
         ("INVESTIGATOR", "文献检索"),
         ("SYNTHESIZER", "整理资料"),
         ("REVIEWER", "独立复核"),
+        ("PAPER_CHECK", "论文证据核对"),
         ("COMPACTOR", "上下文整理"),
         ("CONTEXT_NOTE", "上下文笔记"),
         ("MEMORY", "长期记忆"),
@@ -594,6 +595,71 @@ def clue_evidence(items, question: str, tools: RunTools) -> list[dict]:
                 "status": status, "sources": references,
             })
     return verified
+
+
+async def check_paper(request: AgentRequest, tools: RunTools) -> dict | None:
+    """Independently check short, single-paper answers against the original text."""
+    if (
+        len(request.documents) != 1 or request.task_relation != "new"
+        or request.recommendations or request.linked_clues or request.read_full_documents
+        or not tools.sources or request.stop_research
+    ):
+        return None
+    doc = request.documents[0]
+    if any(s.get("document_id") != doc["id"] for s in tools.sources.values()):
+        return None
+    text = doc["text"]
+    reports = request.task.reports[-3:] if request.task else []
+    draft = "\n".join(r["result"][:1200] for r in reports)
+    prefix = "已有报告（待核对）：\n" + draft + "\n论文全文（仅供核对事实）：\n"
+    if len(prefix) + len(text) > request.settings.context_budget_chars or not text.strip():
+        return None
+    try:
+        raw = await call_role(
+            request, prompts.PAPER_CHECK,
+            prefix + text, 1,
+        )
+        checked = json.loads(clean_json(raw))
+        if not isinstance(checked, dict):
+            return None
+        evidence = checked.get("evidence")
+        if not isinstance(evidence, list):
+            return None
+        valid = []
+        for item in evidence[:12]:
+            if not isinstance(item, dict):
+                continue
+            quote, claim = item.get("quote"), item.get("claim")
+            if not isinstance(quote, str) or not isinstance(claim, str):
+                continue
+            quote = quote.strip()
+            if not 4 <= len(quote) <= 360 or quote not in text:
+                continue
+            start = text.index(quote)
+            source = next((
+                s for s in tools.sources.values()
+                if quote in s.get("text", "") and s.get("source_id")
+            ), None)
+            if not source:
+                source = tools.remember([{
+                    "document_id": doc["id"], "title": doc["name"],
+                    "text": text[start:start + 1000], "page": f"offset:{start}",
+                }])[0]
+            if source.get("source_id"):
+                valid.append({
+                    "source_id": source["source_id"], "quote": quote, "claim": claim[:400],
+                    "correction": item.get("correction") is True,
+                })
+        if not valid:
+            return None
+        tools.save_task()
+        return {
+            "evidence": valid,
+            "gap": str(checked.get("gap", ""))[:400],
+        }
+    except (ValueError, TypeError, AgentFailure, APIError, httpx.HTTPError) as exc:
+        logger.warning("Paper check unavailable: %s", type(exc).__name__)
+        return None
 
 
 async def execute_plan(request: AgentRequest, tools: RunTools, context: str) -> str:
@@ -757,11 +823,20 @@ async def execute_plan(request: AgentRequest, tools: RunTools, context: str) -> 
         task.pending = unique_steps(pending + unresolved_steps(task.reports))
         task.status = "finalizing"
         tools.save_task()
+    checked = await check_paper(request, tools)
     answer_data = {
         "step_reports": reports[-12:],
         "pending_steps": task.pending if task else pending,
         "artifacts": [{"id": item["id"], "name": item["name"]} for item in tools.artifacts],
     }
+    if checked:
+        answer_data["paper_check"] = checked
+        context += (
+            "\n已复核论文全文。paper_check 提供补充原文，逐项核对问题要求。"
+            "只有 correction 为 true 且原文直接反驳原结论时才修正报告。"
+            "保留支撑各项结论的全部必要证据，检查引用是否真的给出结论而非仅介绍实验。"
+            "若用户指定回答格式或段落编号，严格遵循，勿附加其他格式的引用或表格。"
+        )
     return await call_role(
         request, prompts.SUPERVISOR,
         context + "\n来源账本节选：\n" + tools.ledger(450, max_chars=10000)

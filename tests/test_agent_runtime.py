@@ -601,6 +601,33 @@ async def test_runtime_context_retry_exhaustion_finalizes_from_sources(request_d
     assert len(requests) == 4
 
 
+async def test_paper_check_uses_original_text_and_rejects_fabricated_quotes(request_data, monkeypatch):
+    from research_agent.agent import prompts, runtime
+
+    text = "Background " * 100 + "Students manually annotated each item using a web tool."
+    request_data.documents = [{"id": "paper", "name": "paper.pdf", "text": text}]
+    tools = RunTools(request_data, asyncio.Queue())
+    tools.remember([{"document_id": "paper", "page": "offset:0", "text": text[:100]}])
+
+    async def check(request, role, content, max_turns):
+        assert role == prompts.PAPER_CHECK and text in content
+        return json.dumps({
+            "answer": "Manual annotation",
+            "evidence": [
+                {"quote": "Students manually annotated each item", "claim": "manual"},
+                {"quote": "Automatic annotation", "claim": "automatic"},
+            ],
+        })
+
+    monkeypatch.setattr(runtime, "call_role", check)
+    result = await runtime.check_paper(request_data, tools)
+    assert len(result["evidence"]) == 1
+    assert result["evidence"][0]["source_id"] == "S2"
+    assert tools.sources[f"paper:offset:{text.index('Students')}"]["text"].startswith("Students")
+    request_data.documents.append({"id": "other", "text": "unrelated"})
+    assert await runtime.check_paper(request_data, tools) is None
+
+
 async def test_research_comparison_validates_quotes_and_aligns_experiments(request_data, monkeypatch):
     from types import SimpleNamespace
 

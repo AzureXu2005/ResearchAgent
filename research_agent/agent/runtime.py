@@ -28,6 +28,7 @@ from openai import AsyncOpenAI
 from research_agent.agent import prompts
 from research_agent.agent.context_store import NOTE_TYPES, append_notes, load_relevant_notes
 from research_agent.agent.document_reader import DocumentReader
+from research_agent.agent.evidence import render_evidence, validate_experiments, validate_findings
 from research_agent.agent.plan import PlanStep, plan_step, unique_steps
 from research_agent.agent.preparation import clean_json, ensure_diagram, prepare_skills
 from research_agent.agent.runtime_context import RuntimeContextExceeded, RuntimeContextModel
@@ -251,6 +252,8 @@ async def _query_role(
             base_instructions = prompts.TRUST + "\n" + prompts.SYSTEM + "\n" + prompts.SUPERVISOR
             if role_prompt == prompts.EXECUTOR:
                 base_instructions += "\n" + prompts.EXECUTOR
+        if role_prompt in {prompts.EXECUTOR, prompts.DEEP_ANALYSIS, prompts.INVESTIGATOR}:
+            base_instructions += prompts.COMPARISON
         if finalizing:
             base_instructions += (
                 "\n当前步骤轮次已结束。根据已取得的结果写步骤报告和剩余缺口。"
@@ -609,6 +612,8 @@ async def execute_plan(request: AgentRequest, tools: RunTools, context: str) -> 
         context += (
             "\n交付少量按约束筛选的可行方向。仅围绕用户本轮明确提出的主题及限制取证。"
             "用代表性来源支撑排序，标明发表状态和实际算力证据；"
+            "优先推荐能利用用户已有数据、代码和设备的方向。说明与最接近工作的具体差异，"
+            "将已验证的资源需求与估算分开，缺少依据时说明需先实测的瓶颈。"
             "把仅由历史或长期记忆联想到的专题留在本轮检索范围之外。"
             "只在缺失信息可能改变推荐、排序或可行性判断时追加步骤。"
         )
@@ -696,6 +701,13 @@ async def execute_plan(request: AgentRequest, tools: RunTools, context: str) -> 
                 if not isinstance(result, str) or not result.strip():
                     raise ValueError("Empty step result")
                 report["result"] = result[:4000]
+                for key, validate in (
+                    ("experiments", validate_experiments), ("findings", validate_findings),
+                ):
+                    if key in handoff:
+                        report[key] = validate(handoff[key], tools)
+                        if isinstance(handoff[key], list) and len(report[key]) < len(handoff[key]):
+                            report["evidence_warning"] = "部分记录未通过原文校验或超出条数限制，请勿据此下结论。"
                 report["status"] = "blocked" if handoff.get("step_status") == "blocked" else "completed"
                 if task:
                     task.record_constraints(handoff.get("user_constraints"))
@@ -755,6 +767,10 @@ async def execute_plan(request: AgentRequest, tools: RunTools, context: str) -> 
         context + "\n来源账本节选：\n" + tools.ledger(450, max_chars=10000)
         + "\n最终交付，依据以下执行记录直接回答用户。待办是尚未核实的事项，"
         + "附件仅以实际产物列表为准。\n"
+        + "关键事实和数字后紧接 [[S1|逐字原文短摘录]]，编号和原文必须实际存在。"
+        + "只引用已读原文，数字和单位须与摘录一致。若报告含 findings 或 experiments，"
+        + "系统会附上对照表及必要的可比性说明，正文只解释关键差异和局限，"
+        + "避免重复提示或对不同条件下的数值直接排名。\n"
         + json.dumps(answer_data, ensure_ascii=False),
         1,
     )
@@ -883,6 +899,7 @@ async def _workflow(request: AgentRequest, queue: asyncio.Queue):
 async def deliver_answer(tools: RunTools, answer: str, needs_word: bool):
     if _is_dsml(answer):
         raise AgentFailure("模型未生成有效答复。已保留研究进度，可继续执行。")
+    answer = render_evidence(answer, tools)
     queue = tools.queue
     await queue.put({"type": "delta", "text": answer})
     if needs_word and answer.strip():

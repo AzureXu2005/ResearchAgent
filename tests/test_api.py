@@ -286,6 +286,23 @@ def test_run_replay_persistence_and_tenant_isolation(client):
     assert client.get("/api/conversations").json() == []
 
 
+def test_evidence_page_is_escaped_and_user_scoped(client):
+    register(client)
+    upload = client.post(
+        "/api/documents", data={"scope": "attachment"},
+        files={"files": ("paper.txt", b"AUROC 90% <script>alert(1)</script>")},
+    )
+    doc_id = upload.json()[0]["id"]
+    assert wait_document(client, doc_id)["status"] == "ready"
+    url = f"/api/documents/{doc_id}/pages/1"
+    page = client.get(url)
+    assert page.status_code == 200
+    assert "AUROC 90%" in page.text and "&lt;script&gt;" in page.text
+    assert client.get(f"/api/documents/{doc_id}/pages/2").status_code == 404
+    register(client, "other@example.com")
+    assert client.get(url).status_code == 404
+
+
 def test_documents_skills_memories_and_scopes(client):
     register(client)
     upload = client.post(

@@ -601,6 +601,58 @@ async def test_runtime_context_retry_exhaustion_finalizes_from_sources(request_d
     assert len(requests) == 4
 
 
+async def test_research_comparison_validates_quotes_and_aligns_experiments(request_data, monkeypatch):
+    from types import SimpleNamespace
+
+    from research_agent.agent import prompts, runtime
+    from research_agent.api import task_document
+
+    request_data.prompt = "比较四篇论文的方法和实验结果"
+    for index, split in enumerate(("test", "test", "validation", "")):
+        text = f"ECG patient-level {split} AUROC {90 + index}%"
+        request_data.documents.append(task_document(SimpleNamespace(
+            id=f"paper-{index}", name=f"paper-{index}.pdf",
+            pages=[{"number": 1, "text": "Introduction"}, {"number": 2, "text": text}],
+        )))
+
+    async def role(request, role, content, max_turns, tools=None, **kwargs):
+        if role == prompts.SKILL_ROUTER:
+            return '{"mode":"research","preferred_assignee":"deep_analysis"}'
+        if role == prompts.PLANNER:
+            return '{"steps":[]}' if request.task.reports else '{"steps":["比较实验"]}'
+        if role == prompts.DEEP_ANALYSIS:
+            experiments, findings = [], []
+            for index, doc in enumerate(request.documents):
+                await tools.invoke("read_document", {"document_id": doc["id"]})
+                experiments.append({
+                    "source_id": f"S{index + 1}", "quote": f"AUROC {90 + index}%",
+                    "metric": "AUROC", "value": f"{90 + index}%", "unit": "%",
+                    "dataset": "ECG", "split": ("test", "test", "validation", "test")[index],
+                    "protocol": "patient-level",
+                })
+                findings.append({
+                    "source_id": f"S{index + 1}", "quote": "ECG patient-level", "dimension": "方法",
+                })
+            experiments.append({**experiments[0], "value": "99%"})
+            return json.dumps({"result": "a" * 5000, "experiments": experiments, "findings": findings})
+        assert role == prompts.SUPERVISOR
+        assert "evidence_warning" in content and "99%" not in content
+        return "第一篇报告了 90% [[S1|AUROC 90%]]。第二篇 99% [[S2|AUROC 91%]]。[[S2|伪造引文]] [[S99|不存在的来源]]"
+
+    monkeypatch.setattr(runtime, "call_role", role)
+    events = [event async for event in run_agent(request_data)]
+    answer = next(event["text"] for event in events if event["type"] == "delta")
+    assert "可比性" not in answer and "同组" not in answer
+    assert answer.count("数值不宜直接比较") == 1
+    assert "ECG | — | patient-level" in answer
+    assert "99%" not in answer and "伪造引文" not in answer
+    assert "数值待核实" in answer
+    assert "S99 引文未核实" in answer
+    assert "/api/documents/paper-0/pages/2#:~:text=AUROC%2090%25" in answer
+    assert "关键差异与原文" in answer
+    assert len(request_data.task.reports[0]["experiments"]) == 4
+
+
 async def test_recommendations_begin_with_one_focused_step(request_data, monkeypatch):
     from research_agent.agent import prompts
 

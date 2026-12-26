@@ -3,12 +3,13 @@
 import asyncio
 import json
 import logging
+from html import escape
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
@@ -170,12 +171,19 @@ def get_conversation_task(
 
 
 def task_document(doc: Document) -> dict:
+    parts = []
+    page_ranges = []
+    position = 0
+    for page in doc.pages:
+        heading = f"[第 {page['number']} 页]\n"
+        start = position + len(heading)
+        page_ranges.append((start, start + len(page["text"]), page["number"]))
+        part = heading + page["text"] + "\n" + page.get("warning", "")
+        parts.append(part)
+        position += len(part) + 2
     return {
-        "id": doc.id, "name": doc.name,
-        "text": "\n\n".join(
-            f"[第 {page['number']} 页]\n{page['text']}\n{page.get('warning', '')}"
-            for page in doc.pages
-        ),
+        "id": doc.id, "name": doc.name, "text": "\n\n".join(parts),
+        "page_ranges": page_ranges,
     }
 
 
@@ -555,6 +563,23 @@ async def retry_document(
     db.commit()
     request.app.state.jobs.start(f"doc:{doc.id}", request.app.state.jobs.ingest(doc.id))
     return document_data(doc)
+
+
+@router.get("/documents/{document_id}/pages/{number}")
+def document_page(
+    document_id: str, number: int, user: User = Depends(current_user),
+    db: Session = Depends(database),
+):
+    doc = owned(db, Document, document_id, user.id)
+    page = next((p for p in doc.pages if p["number"] == number), None)
+    if page is None or doc.status != "ready":
+        raise HTTPException(404, "页面不存在")
+    title = escape(doc.name) + f" · 第 {number} 页"
+    return HTMLResponse(
+        f'<meta charset="utf-8"><title>{title}</title><h2>{title}</h2>'
+        f'<pre style="white-space:pre-wrap">{escape(page["text"])}</pre>',
+        headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"},
+    )
 
 
 @router.get("/documents/{document_id}/download")
